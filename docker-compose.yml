@@ -1,0 +1,19 @@
+services:
+  builder:
+    build:
+      context: .
+      dockerfile: Dockerfile.build
+    image: nulkast-builder:latest
+    working_dir: /workspace
+    volumes:
+      - .:/workspace
+      - nulkast-cargo-registry:/usr/local/cargo/registry
+      - nulkast-cargo-git:/usr/local/cargo/git
+      - nulkast-target:/workspace/target
+    environment:
+      - CARGO_TERM_COLOR=always
+
+volumes:
+  nulkast-cargo-registry:
+  nulkast-cargo-git:
+  nulkast-target:
