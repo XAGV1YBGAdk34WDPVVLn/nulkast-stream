@@ -285,6 +285,24 @@ impl HardwareH264Encoder {
         self.fatal_output_error
     }
 
+    pub fn set_bitrate_kbps(&mut self, new_bitrate_kbps: u32) -> Result<()> {
+        let codec_api = self
+            .mft
+            .cast::<ICodecAPI>()
+            .context("MFT does not expose ICodecAPI for bitrate reconfigure")?;
+        let bps = new_bitrate_kbps.max(300) * 1000;
+        let vbv_bytes = bps / 8;
+        unsafe {
+            let v_bitrate = VARIANT::from(bps);
+            codec_api
+                .SetValue(&CODECAPI_AVENC_COMMON_MEAN_BITRATE, &v_bitrate)
+                .context("ICodecAPI mean bitrate update failed")?;
+            let v_vbv = VARIANT::from(vbv_bytes);
+            let _ = codec_api.SetValue(&CODECAPI_AVENC_COMMON_BUFFER_SIZE, &v_vbv);
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn init_from_activate(
         activate: &IMFActivate,

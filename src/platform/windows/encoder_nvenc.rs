@@ -24,6 +24,8 @@ pub struct NvencD3d11Encoder {
     session: *mut c_void,
     bitstream_buf: *mut c_void,
     registered: Vec<(usize, *mut c_void)>,
+    init_params: NV_ENC_INITIALIZE_PARAMS,
+    encode_config: NV_ENC_CONFIG,
     width: u32,
     height: u32,
     frame_duration_ms: u64,
@@ -197,6 +199,8 @@ impl NvencD3d11Encoder {
                     session,
                     bitstream_buf: bs_params.bitstreamBuffer,
                     registered: Vec::with_capacity(4),
+                    init_params,
+                    encode_config,
                     width,
                     height,
                     frame_duration_ms: (1000 / fps) as u64,
@@ -220,6 +224,31 @@ impl NvencD3d11Encoder {
             }
         }
         init
+    }
+
+    pub fn set_bitrate_kbps(&mut self, new_bitrate_kbps: u32) -> Result<()> {
+        let reconf = self
+            .api
+            .nvEncReconfigureEncoder
+            .ok_or_else(|| anyhow!("nvEncReconfigureEncoder is null"))?;
+
+        let new_bps = new_bitrate_kbps.max(300) * 1000;
+        self.encode_config.rcParams.averageBitRate = new_bps;
+        self.encode_config.rcParams.maxBitRate = new_bps;
+        self.encode_config.rcParams.vbvBufferSize = new_bps;
+        self.encode_config.rcParams.vbvInitialDelay = new_bps / 2;
+
+        let mut reconf_params: NV_ENC_RECONFIGURE_PARAMS =
+            unsafe { std::mem::MaybeUninit::zeroed().assume_init() };
+        reconf_params.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+        reconf_params.reInitEncodeParams = self.init_params;
+        reconf_params.reInitEncodeParams.encodeConfig = &mut self.encode_config;
+
+        let st = unsafe { reconf(self.session, &mut reconf_params) };
+        if st != NVENC_OK {
+            bail!("nvEncReconfigureEncoder({new_bitrate_kbps}kbps) failed: {st:?}");
+        }
+        Ok(())
     }
 
     pub fn sequence_header_annex_b(&self) -> Option<Vec<u8>> {
