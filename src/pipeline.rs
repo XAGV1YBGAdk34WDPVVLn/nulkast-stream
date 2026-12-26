@@ -49,7 +49,7 @@ impl StreamPipeline {
             cfg.dry_run_local_test
         );
         let stop = Arc::new(AtomicBool::new(false));
-        let (pkt_tx, pkt_rx) = bounded::<OutPacket>(120);
+        let (pkt_tx, pkt_rx) = bounded::<OutPacket>(240);
         // Single shared monotonic clock for sample-accurate A/V sync (0 ms lip-sync drift)
         let session_epoch = Instant::now();
 
@@ -482,6 +482,7 @@ fn run_windows_video_loop(
         let mut next_tick = Instant::now();
         let mut sent_sps_pps = false;
         let mut switched_to_staging = false;
+        let mut drop_until_keyframe = false;
         let mut captured_frames: u64 = 0;
         let mut encoded_packets: u64 = 0;
         let mut keyframes: u64 = 0;
@@ -667,7 +668,20 @@ fn run_windows_video_loop(
                         ts_ms: pkt_ts_ms,
                         is_keyframe,
                     };
-                    if tx.try_send(pkt).is_err() {
+                    if drop_until_keyframe {
+                        if !is_keyframe {
+                            stats.frames_dropped.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        if tx.try_send(pkt).is_ok() {
+                            drop_until_keyframe = false;
+                            stats.frames_encoded.fetch_add(1, Ordering::Relaxed);
+                            fps_window_frames += 1;
+                        } else {
+                            stats.frames_dropped.fetch_add(1, Ordering::Relaxed);
+                        }
+                    } else if tx.try_send(pkt).is_err() {
+                        drop_until_keyframe = true;
                         stats.frames_dropped.fetch_add(1, Ordering::Relaxed);
                     } else {
                         stats.frames_encoded.fetch_add(1, Ordering::Relaxed);

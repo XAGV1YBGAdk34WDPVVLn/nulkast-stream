@@ -14,7 +14,7 @@ use std::time::Instant;
 use windows::core::Interface;
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -69,6 +69,7 @@ pub struct WgcGpuCapture {
     _item: Option<GraphicsCaptureItem>,
     frame_pool: Option<Direct3D11CaptureFramePool>,
     _session: Option<GraphicsCaptureSession>,
+    prev_wgc_frame: Option<Direct3D11CaptureFrame>,
     winrt_device: IDirect3DDevice,
     last_src_size: (i32, i32),
     out_width: u32,
@@ -137,7 +138,7 @@ impl WgcGpuCapture {
                     let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                         &winrt_device,
                         DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                        2,
+                        3,
                         size,
                     )
                     .context("Failed to create WGC Direct3D11CaptureFramePool")?;
@@ -176,7 +177,7 @@ impl WgcGpuCapture {
                     let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                         &winrt_device,
                         DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                        2,
+                        3,
                         size,
                     )
                     .context("Failed to create WGC Direct3D11CaptureFramePool")?;
@@ -289,6 +290,7 @@ impl WgcGpuCapture {
             _item: item_opt,
             frame_pool: frame_pool_opt,
             _session: session_opt,
+            prev_wgc_frame: None,
             winrt_device,
             last_src_size,
             out_width,
@@ -336,10 +338,14 @@ impl WgcGpuCapture {
         let session = self._session.take();
         let pool = self.frame_pool.take();
         let item = self._item.take();
+        let prev_frame = self.prev_wgc_frame.take();
         self.attached_hwnd = None;
         self.closed.store(false, Ordering::Relaxed);
-        if session.is_some() || pool.is_some() || item.is_some() {
+        if session.is_some() || pool.is_some() || item.is_some() || prev_frame.is_some() {
             std::thread::spawn(move || {
+                if let Some(f) = prev_frame {
+                    let _ = f.Close();
+                }
                 if let Some(s) = session {
                     let _ = s.Close();
                 }
@@ -489,7 +495,7 @@ impl WgcGpuCapture {
         let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &self.winrt_device,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            2,
+            3,
             size,
         )
         .context("Failed to create WGC frame pool during rebind")?;
@@ -533,7 +539,7 @@ impl WgcGpuCapture {
                     let _ = pool.Recreate(
                         &self.winrt_device,
                         DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                        2,
+                        3,
                         content_size,
                     );
                 }
@@ -596,8 +602,11 @@ impl WgcGpuCapture {
                 self.has_frame = true;
             }
 
-            // Immediately return WGC frame slot to the 2-frame capture pool
-            let _ = frame.Close();
+            // Keep the current WGC frame alive until the next frame arrives (~16.7ms)
+            // so DWM cannot overwrite `src_tex` while VideoProcessorBlt is still reading it.
+            if let Some(old_frame) = self.prev_wgc_frame.replace(frame) {
+                let _ = old_frame.Close();
+            }
         }
 
         if self.has_frame {
