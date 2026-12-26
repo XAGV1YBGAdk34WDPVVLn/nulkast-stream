@@ -4,14 +4,16 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VideoPreset {
     P1080Fps60,
+    P936Fps60,
     P1080Fps30,
     P720Fps60,
     P720Fps30,
 }
 
 impl VideoPreset {
-    pub const ALL: [VideoPreset; 4] = [
+    pub const ALL: [VideoPreset; 5] = [
         VideoPreset::P1080Fps60,
+        VideoPreset::P936Fps60,
         VideoPreset::P1080Fps30,
         VideoPreset::P720Fps60,
         VideoPreset::P720Fps30,
@@ -19,7 +21,8 @@ impl VideoPreset {
 
     pub fn label(self) -> &'static str {
         match self {
-            VideoPreset::P1080Fps60 => "1080p 60 FPS (6000 kbps — Twitch Max)",
+            VideoPreset::P1080Fps60 => "1080p 60 FPS (7500 kbps — Twitch High)",
+            VideoPreset::P936Fps60 => "936p 60 FPS (7500 kbps — Twitch Sharpest Motion)",
             VideoPreset::P1080Fps30 => "1080p 30 FPS (4500 kbps)",
             VideoPreset::P720Fps60 => "720p 60 FPS (4500 kbps — Fast Motion)",
             VideoPreset::P720Fps30 => "720p 30 FPS (3000 kbps — Low Bandwidth)",
@@ -29,20 +32,21 @@ impl VideoPreset {
     pub fn dimensions(self) -> (u32, u32) {
         match self {
             VideoPreset::P1080Fps60 | VideoPreset::P1080Fps30 => (1920, 1080),
+            VideoPreset::P936Fps60 => (1664, 936),
             VideoPreset::P720Fps60 | VideoPreset::P720Fps30 => (1280, 720),
         }
     }
 
     pub fn fps(self) -> u32 {
         match self {
-            VideoPreset::P1080Fps60 | VideoPreset::P720Fps60 => 60,
+            VideoPreset::P1080Fps60 | VideoPreset::P936Fps60 | VideoPreset::P720Fps60 => 60,
             VideoPreset::P1080Fps30 | VideoPreset::P720Fps30 => 30,
         }
     }
 
     pub fn default_bitrate_kbps(self) -> u32 {
         match self {
-            VideoPreset::P1080Fps60 => 6000,
+            VideoPreset::P1080Fps60 | VideoPreset::P936Fps60 => 7500,
             VideoPreset::P1080Fps30 => 4500,
             VideoPreset::P720Fps60 => 4500,
             VideoPreset::P720Fps30 => 3000,

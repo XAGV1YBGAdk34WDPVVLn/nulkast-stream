@@ -46,6 +46,12 @@ const CODECAPI_AVENC_MPV_DEFAULT_B_PICTURE_COUNT: GUID =
     GUID::from_u128(0x8d390aac_dc5c_4200_b57f_814d04babab2);
 const CODECAPI_AVENC_COMMON_LOW_LATENCY: GUID =
     GUID::from_u128(0x9c27891a_ed7a_40e1_88e8_b22727a024ee);
+const CODECAPI_AVENC_H264_CABAC_ENABLE: GUID =
+    GUID::from_u128(0xee6cad62_d305_4248_a50e_e1b255f7caf8);
+const CODECAPI_AVENC_COMMON_QUALITY_VS_SPEED: GUID =
+    GUID::from_u128(0x98332df8_03cd_476b_89fa_3f9e442dec9f);
+const CODECAPI_AVENC_COMMON_BUFFER_SIZE: GUID =
+    GUID::from_u128(0x0db96574_b6a4_4c8b_8106_3773de0310cd);
 
 const MF_E_TRANSFORM_STREAM_CHANGE: i32 = 0xC00D6D61u32 as i32;
 const MF_E_TRANSFORM_NEED_MORE_INPUT: i32 = 0xC00D6D72u32 as i32;
@@ -404,7 +410,7 @@ impl HardwareH264Encoder {
                 .context("SetInputType(NV12) failed")?;
         }
 
-        // Configure CBR + 2-second Keyframe Interval + 0 B-frames + Low Latency AFTER type negotiation
+        // Configure CBR + 2-second Keyframe Interval + 0 B-frames + High-Motion Quality AFTER type negotiation
         if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
             unsafe {
                 let v_cbr = VARIANT::from(E_AVENC_RATE_CONTROL_CBR);
@@ -415,8 +421,27 @@ impl HardwareH264Encoder {
                 let _ = codec_api.SetValue(&CODECAPI_AVENC_MPV_GOP_SIZE, &v_gop);
                 let v_bframes = VARIANT::from(0u32);
                 let _ = codec_api.SetValue(&CODECAPI_AVENC_MPV_DEFAULT_B_PICTURE_COUNT, &v_bframes);
-                let v_lowlat = VARIANT::from(true);
-                let _ = codec_api.SetValue(&CODECAPI_AVENC_COMMON_LOW_LATENCY, &v_lowlat);
+                let v_lowlat = VARIANT::from(false);
+                let low_lat_ok = codec_api
+                    .SetValue(&CODECAPI_AVENC_COMMON_LOW_LATENCY, &v_lowlat)
+                    .is_ok();
+                let v_cabac = VARIANT::from(true);
+                let cabac_ok = codec_api
+                    .SetValue(&CODECAPI_AVENC_H264_CABAC_ENABLE, &v_cabac)
+                    .is_ok();
+                let v_qvs = VARIANT::from(85u32);
+                let qvs_ok = codec_api
+                    .SetValue(&CODECAPI_AVENC_COMMON_QUALITY_VS_SPEED, &v_qvs)
+                    .is_ok();
+                let vbv_bytes = ((bitrate_kbps as u64 * 1000 / 8) * 2).min(u32::MAX as u64) as u32;
+                let v_vbv = VARIANT::from(vbv_bytes);
+                let vbv_ok = codec_api
+                    .SetValue(&CODECAPI_AVENC_COMMON_BUFFER_SIZE, &v_vbv)
+                    .is_ok();
+                tracing::info!(
+                    "{chosen_name}: ICodecAPI quality knobs: low_lat=false(ok={low_lat_ok}), cabac=true(ok={cabac_ok}), qvs=85(ok={qvs_ok}), vbv_bytes={vbv_bytes}(ok={vbv_ok}), bitrate={}kbps",
+                    bitrate_kbps
+                );
             }
         }
 
