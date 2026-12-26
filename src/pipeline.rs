@@ -475,6 +475,9 @@ fn run_windows_video_loop(
                     "Captured window '{target_title}' closed or replaced; switching to Vibing standby and waiting for restart..."
                 );
                 capture.detach();
+                tracing::info!(
+                    "Detached WGC session for '{target_title}'; streaming Vibing standby"
+                );
                 stats.set_status_message(format!(
                     "Vibing — waiting for '{target_title}' to reopen..."
                 ));

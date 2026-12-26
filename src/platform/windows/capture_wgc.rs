@@ -330,18 +330,28 @@ impl WgcGpuCapture {
         self._session.is_some()
     }
 
-    /// Release the current WGC session/pool while keeping the last NV12 frame in VRAM
-    /// so the stream stays live when a captured game restarts.
+    /// Release the current WGC session/pool on a background thread so WinRT teardown
+    /// on a dying HWND can never deadlock the video pipeline thread.
     pub fn detach(&mut self) {
-        if let Some(session) = self._session.take() {
-            let _ = session.Close();
-        }
-        if let Some(pool) = self.frame_pool.take() {
-            let _ = pool.Close();
-        }
-        self._item = None;
+        let session = self._session.take();
+        let pool = self.frame_pool.take();
+        let item = self._item.take();
         self.attached_hwnd = None;
         self.closed.store(false, Ordering::Relaxed);
+        if session.is_some() || pool.is_some() || item.is_some() {
+            std::thread::spawn(move || {
+                if let Some(s) = session {
+                    let _ = s.Close();
+                }
+                if let Some(p) = pool {
+                    while let Ok(frame) = p.TryGetNextFrame() {
+                        let _ = frame.Close();
+                    }
+                    let _ = p.Close();
+                }
+                drop(item);
+            });
+        }
     }
 
     fn ensure_video_processor(&mut self, src_w: u32, src_h: u32) -> Result<()> {
