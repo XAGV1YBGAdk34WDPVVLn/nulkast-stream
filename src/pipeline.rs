@@ -458,6 +458,7 @@ fn run_windows_video_loop(
         );
         let mut last_standby_draw = Instant::now() - Duration::from_secs(1);
         let mut last_rebind_attempt = Instant::now() - Duration::from_secs(1);
+        let mut last_heartbeat = Instant::now();
         let mut fps_window_start = Instant::now();
         let mut fps_window_frames = 0u32;
 
@@ -469,9 +470,9 @@ fn run_windows_video_loop(
         }
 
         while !stop.load(Ordering::Relaxed) {
-            if capture.is_attached() && capture.is_closed() {
+            if capture.is_attached() && !capture.is_target_alive() {
                 tracing::warn!(
-                    "Captured window '{target_title}' closed; switching to Vibing standby and waiting for restart..."
+                    "Captured window '{target_title}' closed or replaced; switching to Vibing standby and waiting for restart..."
                 );
                 capture.detach();
                 stats.set_status_message(format!(
@@ -624,6 +625,21 @@ fn run_windows_video_loop(
                 stats.set_fps(fps_window_frames as f32 / fps_elapsed);
                 fps_window_frames = 0;
                 fps_window_start = Instant::now();
+            }
+
+            if last_heartbeat.elapsed() >= Duration::from_secs(60) {
+                last_heartbeat = Instant::now();
+                tracing::info!(
+                    "Stream heartbeat: attached={}, state={:?}, fps={:.1}, bitrate={}kbps, encode={:.1}ms, encoded={}, dropped={}, wgc_age={:.1}s",
+                    capture.is_attached(),
+                    stats.state(),
+                    stats.fps(),
+                    stats.bitrate_kbps(),
+                    stats.encode_ms(),
+                    stats.frames_encoded.load(Ordering::Relaxed),
+                    stats.frames_dropped.load(Ordering::Relaxed),
+                    capture.secs_since_last_frame(),
+                );
             }
         }
         tracing::info!(

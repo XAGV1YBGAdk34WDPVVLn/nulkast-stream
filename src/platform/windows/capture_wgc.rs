@@ -10,6 +10,7 @@ use crate::platform::CaptureTarget;
 use anyhow::{anyhow, Context, Result};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 use windows::core::Interface;
 use windows::Foundation::TypedEventHandler;
 use windows::Graphics::Capture::{
@@ -47,6 +48,7 @@ use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
+use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, IsWindowVisible};
 
 /// Ring buffer size so async NVENC can keep 1-3 frames in flight without
 /// `VideoProcessorBlt` overwriting an NV12 texture mid-encode.
@@ -73,6 +75,8 @@ pub struct WgcGpuCapture {
     out_height: u32,
     fps: u32,
     closed: Arc<AtomicBool>,
+    attached_hwnd: Option<isize>,
+    last_frame_at: Instant,
     has_frame: bool,
 }
 
@@ -96,7 +100,7 @@ impl WgcGpuCapture {
         let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)? };
         let winrt_device: IDirect3DDevice = inspectable.cast()?;
 
-        let (item_opt, frame_pool_opt, session_opt, closed, src_w, src_h, last_src_size) =
+        let (item_opt, frame_pool_opt, session_opt, closed, attached_hwnd, src_w, src_h, last_src_size) =
             match target {
                 CaptureTarget::WaitForWindow { .. } => {
                     let sw = crate::standby::STANDBY_WIDTH;
@@ -106,6 +110,7 @@ impl WgcGpuCapture {
                         None,
                         None,
                         Arc::new(AtomicBool::new(false)),
+                        None,
                         sw,
                         sh,
                         (sw as i32, sh as i32),
@@ -144,6 +149,7 @@ impl WgcGpuCapture {
                         Some(frame_pool),
                         Some(session),
                         closed,
+                        Some(*hwnd),
                         sw,
                         sh,
                         (size.Width, size.Height),
@@ -182,6 +188,7 @@ impl WgcGpuCapture {
                         Some(frame_pool),
                         Some(session),
                         closed,
+                        None,
                         sw,
                         sh,
                         (size.Width, size.Height),
@@ -288,12 +295,35 @@ impl WgcGpuCapture {
             out_height,
             fps: fps.max(1),
             closed,
+            attached_hwnd,
+            last_frame_at: Instant::now(),
             has_frame: false,
         })
     }
 
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Relaxed)
+    }
+
+    /// Check both WGC's Closed event and live Win32 window state so killed/replaced
+    /// game processes never leave the stream stuck on a dead HWND's frozen frame.
+    pub fn is_target_alive(&self) -> bool {
+        if self.is_closed() {
+            return false;
+        }
+        if let Some(hwnd) = self.attached_hwnd {
+            let h = HWND(hwnd as *mut _);
+            unsafe {
+                return IsWindow(h).as_bool()
+                    && IsWindowVisible(h).as_bool()
+                    && !IsIconic(h).as_bool();
+            }
+        }
+        true
+    }
+
+    pub fn secs_since_last_frame(&self) -> f32 {
+        self.last_frame_at.elapsed().as_secs_f32()
     }
 
     pub fn is_attached(&self) -> bool {
@@ -310,6 +340,7 @@ impl WgcGpuCapture {
             let _ = pool.Close();
         }
         self._item = None;
+        self.attached_hwnd = None;
         self.closed.store(false, Ordering::Relaxed);
     }
 
@@ -406,6 +437,7 @@ impl WgcGpuCapture {
                 self.d3d_context.Flush();
             }
             self.nv12_ring_idx = next_idx;
+            self.last_frame_at = Instant::now();
             self.has_frame = true;
         }
 
@@ -461,6 +493,10 @@ impl WgcGpuCapture {
         self._item = Some(item);
         self.frame_pool = Some(frame_pool);
         self._session = Some(session);
+        self.attached_hwnd = match *target {
+            CaptureTarget::Window { hwnd, .. } => Some(hwnd),
+            _ => None,
+        };
         Ok(())
     }
 
@@ -546,6 +582,7 @@ impl WgcGpuCapture {
                     self.d3d_context.Flush();
                 }
                 self.nv12_ring_idx = next_idx;
+                self.last_frame_at = Instant::now();
                 self.has_frame = true;
             }
 
