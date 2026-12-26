@@ -38,9 +38,16 @@ impl StreamPipeline {
     pub fn start(
         cfg: AppConfig,
         target: CaptureTarget,
+        target_label: String,
         stats: Arc<StreamStats>,
     ) -> Self {
         stats.reset_session();
+        tracing::info!(
+            "Starting stream pipeline: target={target:?} ('{target_label}'), preset={:?}, bitrate={}kbps, dry_run={}",
+            cfg.preset,
+            cfg.video_bitrate_kbps,
+            cfg.dry_run_local_test
+        );
         let stop = Arc::new(AtomicBool::new(false));
         let (pkt_tx, pkt_rx) = bounded::<OutPacket>(120);
         // Single shared monotonic clock for sample-accurate A/V sync (0 ms lip-sync drift)
@@ -55,6 +62,7 @@ impl StreamPipeline {
             let cfg = cfg.clone();
             handles.push(thread::spawn(move || {
                 run_network_loop(cfg, pkt_rx, stop, stats);
+                tracing::info!("Network thread exited");
             }));
         }
 
@@ -69,15 +77,17 @@ impl StreamPipeline {
                 if let Err(e) = run_windows_video_loop(
                     cfg_v,
                     target,
+                    target_label,
                     session_epoch,
                     tx_v,
                     stop_v.clone(),
                     stats_v.clone(),
                 ) {
                     tracing::error!("Video pipeline error: {e:#}");
-                    stats_v.set_state(StreamState::Error, format!("Video error: {e}"));
+                    stats_v.set_state(StreamState::Error, format!("Video error: {e:#}"));
                     stop_v.store(true, Ordering::Relaxed);
                 }
+                tracing::info!("Video thread exited");
             }));
 
             let stop_a = stop.clone();
@@ -90,12 +100,13 @@ impl StreamPipeline {
                 {
                     tracing::warn!("Audio pipeline stopped: {e:#}");
                 }
+                tracing::info!("Audio thread exited");
             }));
         }
 
         #[cfg(not(windows))]
         {
-            let _ = (target, pkt_tx, session_epoch);
+            let _ = (target, target_label, pkt_tx, session_epoch);
             stats.set_state(
                 StreamState::Error,
                 "Windows GPU capture requires running nulkast.exe on Windows 10/11",
@@ -110,14 +121,44 @@ impl StreamPipeline {
         self.stop.load(Ordering::Relaxed)
     }
 
-    pub fn stop(mut self, stats: &StreamStats) {
-        self.stop.store(true, Ordering::Relaxed);
+    pub fn request_stop(&self) {
+        if !self.stop.swap(true, Ordering::Relaxed) {
+            tracing::info!("Stop requested");
+        }
+    }
+
+    pub fn all_finished(&self) -> bool {
+        self.handles.iter().all(|h| h.is_finished())
+    }
+
+    /// Join already-finished worker threads without blocking the UI thread.
+    pub fn finish_if_done(&mut self, stats: &StreamStats) -> bool {
+        if !self.all_finished() {
+            return false;
+        }
         for h in self.handles.drain(..) {
             let _ = h.join();
         }
         if stats.state() != StreamState::Error {
             stats.set_state(StreamState::Idle, "Stopped");
         }
+        true
+    }
+
+    /// Signal stop and join worker threads on a detached helper thread so closing
+    /// the UI window never freezes waiting on Windows Media Foundation teardown.
+    pub fn stop_nonblocking(mut self, stats: Arc<StreamStats>) {
+        self.request_stop();
+        let handles: Vec<JoinHandle<()>> = self.handles.drain(..).collect();
+        thread::spawn(move || {
+            for h in handles {
+                let _ = h.join();
+            }
+            if stats.state() != StreamState::Error {
+                stats.set_state(StreamState::Idle, "Stopped");
+            }
+            tracing::info!("Pipeline stopped cleanly");
+        });
     }
 }
 
@@ -205,6 +246,10 @@ fn run_network_loop(
         ) {
             Ok(p) => {
                 backoff_secs = 1;
+                tracing::info!(
+                    "RTMP connected and publishing to {} ({width}x{height} @ {fps}fps)",
+                    cfg.ingest_url
+                );
                 stats.set_state(StreamState::Live, "Streaming live to Twitch (RTMPS)");
                 p
             }
@@ -244,6 +289,11 @@ fn run_network_loop(
         let mut window_start = Instant::now();
         let mut last_poll = Instant::now();
         let mut window_bytes: u64 = 0;
+        let mut video_hdrs_sent: u64 = 0;
+        let mut video_frames_sent: u64 = 0;
+        let mut audio_frames_sent: u64 = 0;
+        let mut skipped_before_hdr: u64 = 0;
+        let mut skipped_before_kf: u64 = 0;
 
         while !stop.load(Ordering::Relaxed) {
             if last_poll.elapsed() >= Duration::from_millis(250) {
@@ -264,6 +314,7 @@ fn run_network_loop(
                         OutPacket::VideoSeqHeader(hdr) => {
                             cached_video_hdr = Some(hdr.clone());
                             sent_video_hdr = true;
+                            video_hdrs_sent += 1;
                             publisher.send_video(hdr, 0, false)
                         }
                         OutPacket::AudioSeqHeader(hdr) => {
@@ -276,21 +327,26 @@ fn run_network_loop(
                             is_keyframe,
                         } => {
                             if !sent_video_hdr {
+                                skipped_before_hdr += 1;
                                 continue;
                             }
                             if awaiting_keyframe {
                                 if !is_keyframe {
+                                    skipped_before_kf += 1;
                                     continue;
                                 }
                                 awaiting_keyframe = false;
+                                tracing::info!("RTMP keyframe gate cleared; streaming video frames");
                             }
                             let mono_ts = ts_ms.max(last_video_ts);
                             last_video_ts = mono_ts;
+                            video_frames_sent += 1;
                             publisher.send_video(tag, mono_ts, !is_keyframe)
                         }
                         OutPacket::AudioFrame { tag, ts_ms } => {
                             let mono_ts = ts_ms.max(last_audio_ts);
                             last_audio_ts = mono_ts;
+                            audio_frames_sent += 1;
                             publisher.send_audio(tag, mono_ts)
                         }
                     };
@@ -311,7 +367,7 @@ fn run_network_loop(
                     }
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
             }
 
             let elapsed = window_start.elapsed().as_secs_f64();
@@ -322,6 +378,10 @@ fn run_network_loop(
                 window_start = Instant::now();
             }
         }
+
+        tracing::info!(
+            "RTMP session summary: video_hdrs_sent={video_hdrs_sent}, video_frames_sent={video_frames_sent}, audio_frames_sent={audio_frames_sent}, skipped_before_hdr={skipped_before_hdr}, skipped_before_kf={skipped_before_kf}"
+        );
     }
 }
 
@@ -329,6 +389,7 @@ fn run_network_loop(
 fn run_windows_video_loop(
     cfg: AppConfig,
     target: CaptureTarget,
+    target_label: String,
     session_epoch: Instant,
     tx: Sender<OutPacket>,
     stop: Arc<AtomicBool>,
@@ -351,23 +412,99 @@ fn run_windows_video_loop(
     let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
 
     let result = (|| -> anyhow::Result<()> {
-        let mut capture = WgcGpuCapture::new(&target, width, height)?;
+        let mut capture = WgcGpuCapture::new(&target, width, height, fps)?;
+        tracing::info!("WGC capture initialized ({width}x{height} @ {fps}fps)");
         let mut encoder = HardwareH264Encoder::new(
             &capture.d3d_device,
+            &capture.d3d_context,
             width,
             height,
             fps,
             cfg.video_bitrate_kbps,
+            true,
         )?;
+        tracing::info!("Hardware encoder initialized: {}", encoder.friendly_name);
         stats.set_encoder_name(&encoder.friendly_name);
 
         let mut next_tick = Instant::now();
         let mut sent_sps_pps = false;
+        let mut switched_to_staging = false;
+        let mut captured_frames: u64 = 0;
+        let mut encoded_packets: u64 = 0;
+        let mut keyframes: u64 = 0;
 
+        if let Some(seq_blob) = encoder.sequence_header_annex_b() {
+            if let Some((sps, pps)) = flv::extract_sps_pps(&seq_blob) {
+                if let Some(hdr) = flv::build_avc_sequence_header(&sps, &pps) {
+                    tracing::info!(
+                        "Extracted SPS/PPS from MF_MT_MPEG_SEQUENCE_HEADER (sps={}B, pps={}B)",
+                        sps.len(),
+                        pps.len()
+                    );
+                    let _ = tx.send(OutPacket::VideoSeqHeader(hdr));
+                    sent_sps_pps = true;
+                }
+            }
+        }
+
+        let target_title = match &target {
+            CaptureTarget::WaitForWindow { title_pattern } => title_pattern.clone(),
+            _ => crate::platform::window_title_key(&target_label).to_string(),
+        };
+        let mut standby = crate::standby::StandbyRenderer::new(
+            crate::standby::STANDBY_WIDTH,
+            crate::standby::STANDBY_HEIGHT,
+            &target_title,
+        );
+        let mut last_standby_draw = Instant::now() - Duration::from_secs(1);
+        let mut last_rebind_attempt = Instant::now() - Duration::from_secs(1);
         let mut fps_window_start = Instant::now();
         let mut fps_window_frames = 0u32;
 
+        if !capture.is_attached() {
+            tracing::info!(
+                "Starting in Vibing standby mode; waiting for window '{target_title}'..."
+            );
+            stats.set_status_message(format!("Vibing — waiting for '{target_title}'..."));
+        }
+
         while !stop.load(Ordering::Relaxed) {
+            if capture.is_attached() && capture.is_closed() {
+                tracing::warn!(
+                    "Captured window '{target_title}' closed; switching to Vibing standby and waiting for restart..."
+                );
+                capture.detach();
+                stats.set_status_message(format!(
+                    "Vibing — waiting for '{target_title}' to reopen..."
+                ));
+                last_rebind_attempt = Instant::now();
+            }
+
+            if !capture.is_attached() && last_rebind_attempt.elapsed() >= Duration::from_millis(500)
+            {
+                last_rebind_attempt = Instant::now();
+                let sources = crate::platform::enumerate_sources();
+                if let Some(found) =
+                    crate::platform::find_source_by_title_key(&sources, &target_title)
+                {
+                    match capture.rebind_target(&found.target) {
+                        Ok(()) => {
+                            tracing::info!(
+                                "Reattached WGC capture to restarted window: {}",
+                                found.label
+                            );
+                            stats.set_status_message(if cfg.dry_run_local_test {
+                                "Local GPU benchmark (reattached)"
+                            } else {
+                                "Streaming live to Twitch (RTMPS)"
+                            });
+                        }
+                        Err(e) => {
+                            tracing::debug!("Rebind to '{}' pending: {e:#}", found.label);
+                        }
+                    }
+                }
+            }
             sleep_until_precise(next_tick, &stop);
             if stop.load(Ordering::Relaxed) {
                 break;
@@ -378,19 +515,83 @@ fn run_windows_video_loop(
             }
 
             let t0 = Instant::now();
-            let Some(nv12_tex) = capture.acquire_nv12_texture()? else {
-                continue;
+            let nv12_tex = if capture.is_attached() {
+                match capture.acquire_nv12_texture()? {
+                    Some(tex) => tex,
+                    None => {
+                        if last_standby_draw.elapsed() >= Duration::from_millis(33)
+                            || capture.current_nv12_texture().is_none()
+                        {
+                            let bgra = standby.render(session_epoch.elapsed().as_secs_f32());
+                            last_standby_draw = Instant::now();
+                            capture.render_standby_frame(
+                                bgra,
+                                crate::standby::STANDBY_WIDTH,
+                                crate::standby::STANDBY_HEIGHT,
+                            )?
+                        } else {
+                            capture.current_nv12_texture().unwrap()
+                        }
+                    }
+                }
+            } else if last_standby_draw.elapsed() >= Duration::from_millis(33)
+                || capture.current_nv12_texture().is_none()
+            {
+                let bgra = standby.render(session_epoch.elapsed().as_secs_f32());
+                last_standby_draw = Instant::now();
+                capture.render_standby_frame(
+                    bgra,
+                    crate::standby::STANDBY_WIDTH,
+                    crate::standby::STANDBY_HEIGHT,
+                )?
+            } else {
+                capture.current_nv12_texture().unwrap()
             };
+            captured_frames += 1;
 
             let ts_ms = session_epoch.elapsed().as_millis() as u64;
-            let encoded = encoder.encode_texture(nv12_tex, ts_ms)?;
+            let encoded = encoder.encode_texture(nv12_tex, ts_ms, &stop)?;
+
+            if !switched_to_staging && encoder.using_dxgi && encoder.had_fatal_output_error() {
+                switched_to_staging = true;
+                tracing::warn!(
+                    "DXGI zero-copy encode failed with 0x8000FFFF; switching to staging NV12 buffer"
+                );
+                encoder = HardwareH264Encoder::new(
+                    &capture.d3d_device,
+                    &capture.d3d_context,
+                    width,
+                    height,
+                    fps,
+                    cfg.video_bitrate_kbps,
+                    false,
+                )?;
+                tracing::info!("Fallback encoder initialized: {}", encoder.friendly_name);
+                stats.set_encoder_name(&encoder.friendly_name);
+                if let Some(seq_blob) = encoder.sequence_header_annex_b() {
+                    if let Some((sps, pps)) = flv::extract_sps_pps(&seq_blob) {
+                        if let Some(hdr) = flv::build_avc_sequence_header(&sps, &pps) {
+                            let _ = tx.send(OutPacket::VideoSeqHeader(hdr));
+                            sent_sps_pps = true;
+                        }
+                    }
+                }
+                continue;
+            }
+
             let encode_ms = t0.elapsed().as_secs_f32() * 1000.0;
             stats.set_encode_ms(encode_ms);
 
             for (annex_b, pkt_ts_ms) in encoded {
+                encoded_packets += 1;
                 if !sent_sps_pps {
                     if let Some((sps, pps)) = flv::extract_sps_pps(&annex_b) {
                         if let Some(hdr) = flv::build_avc_sequence_header(&sps, &pps) {
+                            tracing::info!(
+                                "Extracted SPS/PPS from Annex-B frame (sps={}B, pps={}B)",
+                                sps.len(),
+                                pps.len()
+                            );
                             let _ = tx.send(OutPacket::VideoSeqHeader(hdr));
                             sent_sps_pps = true;
                         }
@@ -398,6 +599,12 @@ fn run_windows_video_loop(
                 }
 
                 if let Some((tag, is_keyframe)) = flv::build_avc_nalu_tag(&annex_b, 0) {
+                    if is_keyframe {
+                        if keyframes == 0 {
+                            tracing::info!("First encoded H.264 IDR keyframe ({}B)", tag.len());
+                        }
+                        keyframes += 1;
+                    }
                     let pkt = OutPacket::VideoFrame {
                         tag,
                         ts_ms: pkt_ts_ms,
@@ -419,6 +626,9 @@ fn run_windows_video_loop(
                 fps_window_start = Instant::now();
             }
         }
+        tracing::info!(
+            "Video summary: captured={captured_frames}, encoded={encoded_packets}, keyframes={keyframes}, sent_sps_pps={sent_sps_pps}"
+        );
         Ok(())
     })();
 
@@ -492,14 +702,19 @@ fn run_windows_audio_loop(
                 break;
             }
 
+            const MAX_AUDIO_QUEUE_SAMPLES: usize = 9_600; // ~100 ms of 48 kHz stereo
             while let Ok(chunk) = game_rx.try_recv() {
-                if game_q.len() < 48_000 {
-                    game_q.extend(chunk);
+                game_q.extend(chunk);
+                if game_q.len() > MAX_AUDIO_QUEUE_SAMPLES {
+                    let excess = game_q.len() - MAX_AUDIO_QUEUE_SAMPLES;
+                    game_q.drain(..excess);
                 }
             }
             while let Ok(chunk) = mic_rx.try_recv() {
-                if mic_q.len() < 48_000 {
-                    mic_q.extend(chunk);
+                mic_q.extend(chunk);
+                if mic_q.len() > MAX_AUDIO_QUEUE_SAMPLES {
+                    let excess = mic_q.len() - MAX_AUDIO_QUEUE_SAMPLES;
+                    mic_q.drain(..excess);
                 }
             }
 

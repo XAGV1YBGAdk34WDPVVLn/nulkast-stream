@@ -99,11 +99,21 @@ impl WindowsAacEncoder {
             sample.SetSampleDuration(duration_100ns)?;
         }
 
-        unsafe {
-            let _ = self.mft.ProcessInput(0, &sample, 0);
+        let mut frames = Vec::new();
+        if unsafe { self.mft.ProcessInput(0, &sample, 0) }.is_err() {
+            self.drain_outputs(&mut frames)?;
+            unsafe {
+                self.mft
+                    .ProcessInput(0, &sample, 0)
+                    .context("AAC MFT ProcessInput failed after draining output")?;
+            }
         }
 
-        let mut frames = Vec::new();
+        self.drain_outputs(&mut frames)?;
+        Ok(frames)
+    }
+
+    fn drain_outputs(&mut self, frames: &mut Vec<(Vec<u8>, u32)>) -> Result<()> {
         loop {
             let out_sample: IMFSample = unsafe { MFCreateSample()? };
             let out_mem: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(self.output_buf_size)? };
@@ -146,8 +156,7 @@ impl WindowsAacEncoder {
                 }
             }
         }
-
-        Ok(frames)
+        Ok(())
     }
 }
 

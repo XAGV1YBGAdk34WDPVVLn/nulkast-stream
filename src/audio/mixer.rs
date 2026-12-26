@@ -4,6 +4,46 @@
 pub const TARGET_SAMPLE_RATE: u32 = 48_000;
 pub const AAC_FRAME_SAMPLES: usize = 1024; // 1024 stereo samples = 21.333 ms @ 48 kHz
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PcmSampleFormat {
+    Float32,
+    Int16,
+    Int24,
+    Int32,
+}
+
+/// Decode raw little-endian PCM bytes into normalized `f32` samples in `[-1.0, 1.0]`.
+pub fn decode_pcm_bytes(bytes: &[u8], fmt: PcmSampleFormat, out: &mut Vec<f32>) {
+    match fmt {
+        PcmSampleFormat::Float32 => {
+            for chunk in bytes.chunks_exact(4) {
+                let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                out.push(v);
+            }
+        }
+        PcmSampleFormat::Int16 => {
+            for chunk in bytes.chunks_exact(2) {
+                let v = i16::from_le_bytes([chunk[0], chunk[1]]);
+                out.push(v as f32 / 32_768.0);
+            }
+        }
+        PcmSampleFormat::Int24 => {
+            for chunk in bytes.chunks_exact(3) {
+                // Sign-extend 24-bit signed little-endian integer into i32
+                let raw = (chunk[0] as u32) | ((chunk[1] as u32) << 8) | ((chunk[2] as u32) << 16);
+                let signed = ((raw << 8) as i32) >> 8;
+                out.push(signed as f32 / 8_388_608.0);
+            }
+        }
+        PcmSampleFormat::Int32 => {
+            for chunk in bytes.chunks_exact(4) {
+                let v = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                out.push(v as f32 / 2_147_483_648.0);
+            }
+        }
+    }
+}
+
 /// Linear resampler converting interleaved `in_channels` float PCM at `in_rate`
 /// into interleaved stereo (2 ch) float PCM at 48 kHz.
 pub fn resample_to_48k_stereo(
@@ -193,5 +233,47 @@ mod tests {
         assert_eq!(gdb, -100.0);
         assert_eq!(mdb, -100.0);
         assert!(out.iter().all(|&s| s == 0));
+    }
+
+    #[test]
+    fn decodes_all_pcm_sample_formats() {
+        let mut out = Vec::new();
+
+        // Float32
+        let mut f32_bytes = Vec::new();
+        f32_bytes.extend_from_slice(&0.5f32.to_le_bytes());
+        f32_bytes.extend_from_slice(&(-0.25f32).to_le_bytes());
+        decode_pcm_bytes(&f32_bytes, PcmSampleFormat::Float32, &mut out);
+        assert_eq!(out.len(), 2);
+        assert!((out[0] - 0.5).abs() < 1e-6);
+        assert!((out[1] + 0.25).abs() < 1e-6);
+
+        // Int16
+        out.clear();
+        let mut i16_bytes = Vec::new();
+        i16_bytes.extend_from_slice(&16_384i16.to_le_bytes());
+        i16_bytes.extend_from_slice(&(-32_768i16).to_le_bytes());
+        decode_pcm_bytes(&i16_bytes, PcmSampleFormat::Int16, &mut out);
+        assert_eq!(out.len(), 2);
+        assert!((out[0] - 0.5).abs() < 1e-5);
+        assert!((out[1] + 1.0).abs() < 1e-5);
+
+        // Int24 (+0.5 = 4_194_304 = 0x400000, -1.0 = -8_388_608 = 0x800000)
+        out.clear();
+        let i24_bytes = [0x00, 0x00, 0x40, 0x00, 0x00, 0x80];
+        decode_pcm_bytes(&i24_bytes, PcmSampleFormat::Int24, &mut out);
+        assert_eq!(out.len(), 2);
+        assert!((out[0] - 0.5).abs() < 1e-6);
+        assert!((out[1] + 1.0).abs() < 1e-6);
+
+        // Int32
+        out.clear();
+        let mut i32_bytes = Vec::new();
+        i32_bytes.extend_from_slice(&1_073_741_824i32.to_le_bytes());
+        i32_bytes.extend_from_slice(&i32::MIN.to_le_bytes());
+        decode_pcm_bytes(&i32_bytes, PcmSampleFormat::Int32, &mut out);
+        assert_eq!(out.len(), 2);
+        assert!((out[0] - 0.5).abs() < 1e-6);
+        assert!((out[1] + 1.0).abs() < 1e-6);
     }
 }

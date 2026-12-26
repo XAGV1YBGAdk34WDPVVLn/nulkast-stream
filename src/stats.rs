@@ -9,6 +9,7 @@ pub enum StreamState {
     Live,
     DryRun,
     Reconnecting,
+    Stopping,
     Error,
 }
 
@@ -20,6 +21,7 @@ impl StreamState {
             StreamState::Live => "LIVE",
             StreamState::DryRun => "DRY RUN (LOCAL)",
             StreamState::Reconnecting => "RECONNECTING...",
+            StreamState::Stopping => "STOPPING...",
             StreamState::Error => "ERROR",
         }
     }
@@ -96,6 +98,10 @@ impl StreamStats {
         if matches!(state, StreamState::Idle | StreamState::Error) {
             *self.started_at.write() = None;
         }
+    }
+
+    pub fn set_status_message(&self, msg: impl Into<String>) {
+        *self.status_message.write() = msg.into();
     }
 
     pub fn state(&self) -> StreamState {

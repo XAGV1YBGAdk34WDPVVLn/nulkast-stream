@@ -86,13 +86,37 @@ impl Transport {
         }
     }
 
-    fn set_nonblocking(&self, nonblocking: bool) {
+    /// Peek the underlying TCP socket without switching `TlsStream` to non-blocking
+    /// during `TlsStream::read`, preventing partial TLS record `WouldBlock` corruption.
+    /// Returns:
+    ///   - `Ok(Some(true))` if at least 1 byte is ready to read
+    ///   - `Ok(Some(false))` if no bytes are currently waiting
+    ///   - `Ok(None)` if the peer closed the connection (EOF)
+    fn has_readable_bytes(&self) -> std::io::Result<Option<bool>> {
+        let tcp = match self {
+            Transport::Plain(s) => s,
+            Transport::Tls(s) => s.get_ref(),
+        };
+        let mut probe = [0u8; 1];
+        tcp.set_nonblocking(true)?;
+        let res = tcp.peek(&mut probe);
+        let _ = tcp.set_nonblocking(false);
+
+        match res {
+            Ok(0) => Ok(None),
+            Ok(_) => Ok(Some(true)),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(Some(false)),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn set_read_timeout(&self, timeout: Option<Duration>) {
         match self {
             Transport::Plain(s) => {
-                let _ = s.set_nonblocking(nonblocking);
+                let _ = s.set_read_timeout(timeout);
             }
             Transport::Tls(s) => {
-                let _ = s.get_ref().set_nonblocking(nonblocking);
+                let _ = s.get_ref().set_read_timeout(timeout);
             }
         }
     }
@@ -276,44 +300,34 @@ impl RtmpPublisher {
             .map_err(|e| anyhow!("RTMP metadata error: {e:?}"))?;
         publisher.handle_results(vec![meta_res])?;
 
-        // Keep socket blocking for reliable TLS writes, with a short read timeout for server pings/acks
-        match &publisher.transport {
-            Transport::Plain(s) => {
-                let _ = s.set_read_timeout(Some(Duration::from_millis(2)));
-            }
-            Transport::Tls(s) => {
-                let _ = s.get_ref().set_read_timeout(Some(Duration::from_millis(2)));
-            }
-        }
+        // Keep socket blocking with a 500ms read timeout so a started TLS record always completes cleanly
+        publisher.transport.set_read_timeout(Some(Duration::from_millis(500)));
         let _ = publisher.transport.flush();
 
         Ok(publisher)
     }
 
-    /// Non-blocking drain of inbound Twitch server control messages (PingRequest,
-    /// WindowAckSize, PeerBandwidth) so long streams never time out or stall.
+    /// Safely drain inbound Twitch server control messages (PingRequest,
+    /// WindowAckSize, PeerBandwidth) without interrupting TLS record framing.
     pub fn poll_server(&mut self) -> Result<()> {
         let mut buf = [0u8; 2048];
-        self.transport.set_nonblocking(true);
-        let read_res = self.transport.read(&mut buf);
-        self.transport.set_nonblocking(false);
-
-        match read_res {
-            Ok(0) => bail!("Twitch ingest closed the connection"),
-            Ok(n) => {
-                let results = self
-                    .session
-                    .handle_input(&buf[..n])
-                    .map_err(|e| anyhow!("RTMP server control error: {e:?}"))?;
-                self.handle_results(results)?;
-                self.transport.flush()?;
+        for _ in 0..8 {
+            match self.transport.has_readable_bytes()? {
+                Some(false) => break,
+                None => bail!("Twitch ingest closed the connection"),
+                Some(true) => {
+                    let n = self.transport.read(&mut buf)?;
+                    if n == 0 {
+                        bail!("Twitch ingest closed the connection");
+                    }
+                    let results = self
+                        .session
+                        .handle_input(&buf[..n])
+                        .map_err(|e| anyhow!("RTMP server control error: {e:?}"))?;
+                    self.handle_results(results)?;
+                    self.transport.flush()?;
+                }
             }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) => {}
-            Err(e) => return Err(e.into()),
         }
         Ok(())
     }
@@ -381,5 +395,162 @@ mod tests {
     #[test]
     fn rejects_invalid_scheme() {
         assert!(RtmpEndpoint::parse("https://twitch.tv/app").is_err());
+    }
+
+    #[test]
+    fn publishes_video_and_audio_to_local_rtmp_server() {
+        use rml_rtmp::sessions::{ServerSession, ServerSessionConfig, ServerSessionEvent, ServerSessionResult};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+
+        let server_thread = thread::spawn(move || -> (bool, bool, usize, usize) {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut hs = Handshake::new(PeerType::Server);
+            let mut buf = [0u8; 4096];
+
+            let remaining = loop {
+                let n = stream.read(&mut buf).expect("hs read");
+                assert!(n > 0, "unexpected EOF during server handshake");
+                match hs.process_bytes(&buf[..n]).expect("hs process") {
+                    HandshakeProcessResult::InProgress { response_bytes } => {
+                        if !response_bytes.is_empty() {
+                            stream.write_all(&response_bytes).unwrap();
+                            stream.flush().unwrap();
+                        }
+                    }
+                    HandshakeProcessResult::Completed {
+                        response_bytes,
+                        remaining_bytes,
+                    } => {
+                        if !response_bytes.is_empty() {
+                            stream.write_all(&response_bytes).unwrap();
+                            stream.flush().unwrap();
+                        }
+                        break remaining_bytes;
+                    }
+                }
+            };
+
+            let (mut server, init_res) =
+                ServerSession::new(ServerSessionConfig::new()).expect("server session");
+            let handle_out = |s: &mut ServerSession,
+                              sock: &mut TcpStream,
+                              results: Vec<ServerSessionResult>,
+                              got_meta: &mut bool,
+                              got_publish: &mut bool,
+                              video_pkts: &mut usize,
+                              audio_pkts: &mut usize| {
+                for r in results {
+                    match r {
+                        ServerSessionResult::OutboundResponse(pkt) => {
+                            sock.write_all(&pkt.bytes).unwrap();
+                        }
+                        ServerSessionResult::RaisedEvent(ev) => match ev {
+                            ServerSessionEvent::ConnectionRequested { request_id, .. } => {
+                                for r2 in s.accept_request(request_id).unwrap() {
+                                    if let ServerSessionResult::OutboundResponse(p) = r2 {
+                                        sock.write_all(&p.bytes).unwrap();
+                                    }
+                                }
+                            }
+                            ServerSessionEvent::PublishStreamRequested { request_id, .. } => {
+                                *got_publish = true;
+                                for r2 in s.accept_request(request_id).unwrap() {
+                                    if let ServerSessionResult::OutboundResponse(p) = r2 {
+                                        sock.write_all(&p.bytes).unwrap();
+                                    }
+                                }
+                            }
+                            ServerSessionEvent::StreamMetadataChanged { .. } => {
+                                *got_meta = true;
+                            }
+                            ServerSessionEvent::VideoDataReceived { .. } => {
+                                *video_pkts += 1;
+                            }
+                            ServerSessionEvent::AudioDataReceived { .. } => {
+                                *audio_pkts += 1;
+                            }
+                            _ => {}
+                        },
+                        ServerSessionResult::UnhandleableMessageReceived(_) => {}
+                    }
+                }
+                sock.flush().unwrap();
+            };
+
+            let mut got_meta = false;
+            let mut got_publish = false;
+            let mut video_pkts = 0usize;
+            let mut audio_pkts = 0usize;
+
+            handle_out(
+                &mut server,
+                &mut stream,
+                init_res,
+                &mut got_meta,
+                &mut got_publish,
+                &mut video_pkts,
+                &mut audio_pkts,
+            );
+            if !remaining.is_empty() {
+                let res = server.handle_input(&remaining).unwrap();
+                handle_out(
+                    &mut server,
+                    &mut stream,
+                    res,
+                    &mut got_meta,
+                    &mut got_publish,
+                    &mut video_pkts,
+                    &mut audio_pkts,
+                );
+            }
+
+            while video_pkts < 2 || audio_pkts < 2 {
+                let n = stream.read(&mut buf).expect("session read");
+                if n == 0 {
+                    break;
+                }
+                let res = server.handle_input(&buf[..n]).unwrap();
+                handle_out(
+                    &mut server,
+                    &mut stream,
+                    res,
+                    &mut got_meta,
+                    &mut got_publish,
+                    &mut video_pkts,
+                    &mut audio_pkts,
+                );
+            }
+
+            (got_publish, got_meta, video_pkts, audio_pkts)
+        });
+
+        let url = format!("rtmp://127.0.0.1:{port}/app");
+        let mut pub_client =
+            RtmpPublisher::connect_and_publish(&url, "live_test_key", 1280, 720, 60, 4500, 160)
+                .expect("connect and publish");
+
+        pub_client.poll_server().expect("poll_server idle");
+
+        let v_seq = vec![0x17, 0x00, 0x00, 0x00, 0x00, 0x01, 0x64, 0x00, 0x2A, 0xFF, 0xE1];
+        let v_idr = vec![0x17, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x65, 0x88];
+        let a_seq = vec![0xAF, 0x00, 0x11, 0x90];
+        let a_raw = vec![0xAF, 0x01, 0xDE, 0xAD, 0xBE, 0xEF];
+
+        pub_client.send_video(v_seq, 0, false).unwrap();
+        pub_client.send_audio(a_seq, 0).unwrap();
+        pub_client.send_video(v_idr, 16, false).unwrap();
+        pub_client.send_audio(a_raw, 21).unwrap();
+        pub_client.poll_server().expect("poll_server after send");
+
+        let (got_publish, got_meta, video_pkts, audio_pkts) = server_thread.join().unwrap();
+        assert!(got_publish, "server never received publish request");
+        assert!(got_meta, "server never received metadata");
+        assert_eq!(video_pkts, 2);
+        assert_eq!(audio_pkts, 2);
     }
 }

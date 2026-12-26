@@ -107,9 +107,10 @@ unsafe extern "system" fn enum_window_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let mut pid: u32 = 0;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
 
+    let short_title = crate::platform::truncate_label(&title, 56);
     let list = &mut *(lparam.0 as *mut Vec<CaptureSource>);
     list.push(CaptureSource {
-        label: format!("{title} (PID {pid})"),
+        label: format!("{short_title} (PID {pid})"),
         target: CaptureTarget::Window {
             hwnd: hwnd.0 as isize,
             pid,
