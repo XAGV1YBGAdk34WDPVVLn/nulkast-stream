@@ -129,8 +129,8 @@ impl NvencD3d11Encoder {
                 encode_config.rcParams.rateControlMode = _NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_CBR;
                 encode_config.rcParams.averageBitRate = bitrate_bps;
                 encode_config.rcParams.maxBitRate = bitrate_bps;
-                encode_config.rcParams.vbvBufferSize = bitrate_bps * 2; // 2s VBV buffer in bits
-                encode_config.rcParams.vbvInitialDelay = bitrate_bps;   // 1s initial delay
+                encode_config.rcParams.vbvBufferSize = bitrate_bps;         // 1.0s VBV buffer for smooth TCP pacing
+                encode_config.rcParams.vbvInitialDelay = bitrate_bps / 2;   // 0.5s initial delay
                 encode_config.rcParams.multiPass =
                     _NV_ENC_MULTI_PASS::NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
                 encode_config.rcParams.set_enableAQ(1);

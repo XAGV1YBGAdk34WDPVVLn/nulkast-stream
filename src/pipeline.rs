@@ -288,17 +288,35 @@ fn run_network_loop(
 
         let mut window_start = Instant::now();
         let mut last_poll = Instant::now();
+        let mut last_net_hb = Instant::now();
+        let mut last_slow_send_log = Instant::now() - Duration::from_secs(10);
         let mut window_bytes: u64 = 0;
         let mut video_hdrs_sent: u64 = 0;
         let mut video_frames_sent: u64 = 0;
         let mut audio_frames_sent: u64 = 0;
         let mut skipped_before_hdr: u64 = 0;
         let mut skipped_before_kf: u64 = 0;
+        let mut v_sent_win: u64 = 0;
+        let mut a_sent_win: u64 = 0;
+        let mut send_count: u64 = 0;
+        let mut send_ms_sum: f64 = 0.0;
+        let mut send_ms_max: f64 = 0.0;
+        let mut poll_ms_max: f64 = 0.0;
+        let mut q_max: usize = 0;
 
         while !stop.load(Ordering::Relaxed) {
-            if last_poll.elapsed() >= Duration::from_millis(250) {
+            if last_poll.elapsed() >= Duration::from_millis(1000) {
                 last_poll = Instant::now();
-                if let Err(e) = publisher.poll_server() {
+                let p0 = Instant::now();
+                let poll_res = publisher.poll_server();
+                let p_ms = p0.elapsed().as_secs_f64() * 1000.0;
+                if p_ms > poll_ms_max {
+                    poll_ms_max = p_ms;
+                }
+                if p_ms > 50.0 {
+                    tracing::warn!("Slow RTMP poll_server: {p_ms:.1}ms");
+                }
+                if let Err(e) = poll_res {
                     tracing::warn!("RTMP server poll error, reconnecting: {e:#}");
                     stats.set_state(
                         StreamState::Reconnecting,
@@ -308,8 +326,15 @@ fn run_network_loop(
                 }
             }
 
+            let cur_q = rx.len();
+            if cur_q > q_max {
+                q_max = cur_q;
+            }
+
             match rx.recv_timeout(Duration::from_millis(25)) {
                 Ok(pkt) => {
+                    let s0 = Instant::now();
+                    let is_video_frame = matches!(pkt, OutPacket::VideoFrame { .. });
                     let send_res = match pkt {
                         OutPacket::VideoSeqHeader(hdr) => {
                             cached_video_hdr = Some(hdr.clone());
@@ -341,18 +366,36 @@ fn run_network_loop(
                             let mono_ts = ts_ms.max(last_video_ts);
                             last_video_ts = mono_ts;
                             video_frames_sent += 1;
+                            v_sent_win += 1;
                             publisher.send_video(tag, mono_ts, !is_keyframe)
                         }
                         OutPacket::AudioFrame { tag, ts_ms } => {
                             let mono_ts = ts_ms.max(last_audio_ts);
                             last_audio_ts = mono_ts;
                             audio_frames_sent += 1;
+                            a_sent_win += 1;
                             publisher.send_audio(tag, mono_ts)
                         }
                     };
+                    let s_ms = s0.elapsed().as_secs_f64() * 1000.0;
+                    send_count += 1;
+                    send_ms_sum += s_ms;
+                    if s_ms > send_ms_max {
+                        send_ms_max = s_ms;
+                    }
 
                     match send_res {
                         Ok(n) => {
+                            if is_video_frame
+                                && s_ms > 100.0
+                                && last_slow_send_log.elapsed() >= Duration::from_secs(5)
+                            {
+                                last_slow_send_log = Instant::now();
+                                tracing::warn!(
+                                    "Slow RTMP send: {s_ms:.1}ms (q_depth={}/240, bytes={n})",
+                                    rx.len()
+                                );
+                            }
                             window_bytes += n as u64;
                             stats.bytes_sent.fetch_add(n as u64, Ordering::Relaxed);
                         }
@@ -376,6 +419,28 @@ fn run_network_loop(
                 stats.set_bitrate_kbps(kbps);
                 window_bytes = 0;
                 window_start = Instant::now();
+            }
+
+            if last_net_hb.elapsed() >= Duration::from_secs(30) {
+                last_net_hb = Instant::now();
+                let send_avg = if send_count > 0 {
+                    send_ms_sum / send_count as f64
+                } else {
+                    0.0
+                };
+                tracing::info!(
+                    "Net heartbeat: state={:?}, bitrate={}kbps, v_sent={v_sent_win}, a_sent={a_sent_win}, q_depth={}/240 (max={q_max}), send_avg={send_avg:.2}ms, send_max={send_ms_max:.1}ms, poll_max={poll_ms_max:.1}ms",
+                    stats.state(),
+                    stats.bitrate_kbps(),
+                    rx.len(),
+                );
+                v_sent_win = 0;
+                a_sent_win = 0;
+                send_count = 0;
+                send_ms_sum = 0.0;
+                send_ms_max = 0.0;
+                poll_ms_max = 0.0;
+                q_max = 0;
             }
         }
 
@@ -515,6 +580,14 @@ fn run_windows_video_loop(
         let mut last_heartbeat = Instant::now();
         let mut fps_window_start = Instant::now();
         let mut fps_window_frames = 0u32;
+        let mut enc_ms_sum: f64 = 0.0;
+        let mut enc_ms_max: f64 = 0.0;
+        let mut enc_count: u64 = 0;
+        let mut frame_bytes_sum: u64 = 0;
+        let mut idr_bytes_sum: u64 = 0;
+        let mut idr_count: u64 = 0;
+        let mut drop_events: u64 = 0;
+        let mut dropped_in_burst: u64 = 0;
 
         if !capture.is_attached() {
             tracing::info!(
@@ -639,6 +712,11 @@ fn run_windows_video_loop(
 
             let encode_ms = t0.elapsed().as_secs_f32() * 1000.0;
             stats.set_encode_ms(encode_ms);
+            enc_ms_sum += encode_ms as f64;
+            if encode_ms as f64 > enc_ms_max {
+                enc_ms_max = encode_ms as f64;
+            }
+            enc_count += 1;
 
             for (annex_b, pkt_ts_ms) in encoded {
                 encoded_packets += 1;
@@ -657,7 +735,10 @@ fn run_windows_video_loop(
                 }
 
                 if let Some((tag, is_keyframe)) = flv::build_avc_nalu_tag(&annex_b, 0) {
+                    frame_bytes_sum += tag.len() as u64;
                     if is_keyframe {
+                        idr_bytes_sum += tag.len() as u64;
+                        idr_count += 1;
                         if keyframes == 0 {
                             tracing::info!("First encoded H.264 IDR keyframe ({}B)", tag.len());
                         }
@@ -670,18 +751,32 @@ fn run_windows_video_loop(
                     };
                     if drop_until_keyframe {
                         if !is_keyframe {
+                            dropped_in_burst += 1;
                             stats.frames_dropped.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
                         if tx.try_send(pkt).is_ok() {
+                            tracing::info!(
+                                "Recovered on IDR keyframe after skipping {dropped_in_burst} frames (q_depth={}/240)",
+                                tx.len()
+                            );
                             drop_until_keyframe = false;
+                            dropped_in_burst = 0;
                             stats.frames_encoded.fetch_add(1, Ordering::Relaxed);
                             fps_window_frames += 1;
                         } else {
+                            dropped_in_burst += 1;
                             stats.frames_dropped.fetch_add(1, Ordering::Relaxed);
                         }
                     } else if tx.try_send(pkt).is_err() {
                         drop_until_keyframe = true;
+                        drop_events += 1;
+                        dropped_in_burst = 1;
+                        tracing::warn!(
+                            "Packet queue full ({}/240); dropping until next IDR keyframe (bitrate={}kbps)",
+                            tx.len(),
+                            stats.bitrate_kbps()
+                        );
                         stats.frames_dropped.fetch_add(1, Ordering::Relaxed);
                     } else {
                         stats.frames_encoded.fetch_add(1, Ordering::Relaxed);
@@ -697,19 +792,39 @@ fn run_windows_video_loop(
                 fps_window_start = Instant::now();
             }
 
-            if last_heartbeat.elapsed() >= Duration::from_secs(60) {
+            if last_heartbeat.elapsed() >= Duration::from_secs(30) {
                 last_heartbeat = Instant::now();
+                let enc_avg = if enc_count > 0 {
+                    enc_ms_sum / enc_count as f64
+                } else {
+                    0.0
+                };
+                let frame_kb = if enc_count > 0 {
+                    (frame_bytes_sum as f64 / enc_count as f64) / 1024.0
+                } else {
+                    0.0
+                };
+                let idr_kb = if idr_count > 0 {
+                    (idr_bytes_sum as f64 / idr_count as f64) / 1024.0
+                } else {
+                    0.0
+                };
                 tracing::info!(
-                    "Stream heartbeat: attached={}, state={:?}, fps={:.1}, bitrate={}kbps, encode={:.1}ms, encoded={}, dropped={}, wgc_age={:.1}s",
+                    "Video heartbeat: attached={}, state={:?}, fps={:.1}, enc_avg={enc_avg:.2}ms, enc_max={enc_ms_max:.1}ms, frame_kb={frame_kb:.1}, idr_kb={idr_kb:.1}, q_depth={}/240, encoded={}, dropped={}, drop_events={drop_events}, wgc_age={:.1}s",
                     capture.is_attached(),
                     stats.state(),
                     stats.fps(),
-                    stats.bitrate_kbps(),
-                    stats.encode_ms(),
+                    tx.len(),
                     stats.frames_encoded.load(Ordering::Relaxed),
                     stats.frames_dropped.load(Ordering::Relaxed),
                     capture.secs_since_last_frame(),
                 );
+                enc_ms_sum = 0.0;
+                enc_ms_max = 0.0;
+                enc_count = 0;
+                frame_bytes_sum = 0;
+                idr_bytes_sum = 0;
+                idr_count = 0;
             }
         }
         tracing::info!(

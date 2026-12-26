@@ -74,6 +74,28 @@ impl Transport {
         let _ = tcp.set_nodelay(true);
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            use windows::Win32::Networking::WinSock::{
+                setsockopt, SOCKET, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF,
+            };
+            let sock = SOCKET(tcp.as_raw_socket() as usize);
+            let sndbuf: i32 = 512 * 1024;
+            let rcvbuf: i32 = 256 * 1024;
+            unsafe {
+                let snd_bytes = std::slice::from_raw_parts(
+                    &sndbuf as *const i32 as *const u8,
+                    std::mem::size_of::<i32>(),
+                );
+                let rcv_bytes = std::slice::from_raw_parts(
+                    &rcvbuf as *const i32 as *const u8,
+                    std::mem::size_of::<i32>(),
+                );
+                let _ = setsockopt(sock, SOL_SOCKET, SO_SNDBUF, Some(snd_bytes));
+                let _ = setsockopt(sock, SOL_SOCKET, SO_RCVBUF, Some(rcv_bytes));
+            }
+        }
 
         if ep.use_tls {
             let connector = TlsConnector::new().context("Failed to initialize TLS connector")?;
@@ -300,8 +322,8 @@ impl RtmpPublisher {
             .map_err(|e| anyhow!("RTMP metadata error: {e:?}"))?;
         publisher.handle_results(vec![meta_res])?;
 
-        // Keep socket blocking with a 500ms read timeout so a started TLS record always completes cleanly
-        publisher.transport.set_read_timeout(Some(Duration::from_millis(500)));
+        // Keep socket blocking with a 100ms read timeout so a started TLS record completes quickly
+        publisher.transport.set_read_timeout(Some(Duration::from_millis(100)));
         let _ = publisher.transport.flush();
 
         Ok(publisher)
@@ -316,10 +338,19 @@ impl RtmpPublisher {
                 Some(false) => break,
                 None => bail!("Twitch ingest closed the connection"),
                 Some(true) => {
-                    let n = self.transport.read(&mut buf)?;
-                    if n == 0 {
-                        bail!("Twitch ingest closed the connection");
-                    }
+                    let n = match self.transport.read(&mut buf) {
+                        Ok(0) => bail!("Twitch ingest closed the connection"),
+                        Ok(n) => n,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            break;
+                        }
+                        Err(e) => return Err(e.into()),
+                    };
                     let results = self
                         .session
                         .handle_input(&buf[..n])
