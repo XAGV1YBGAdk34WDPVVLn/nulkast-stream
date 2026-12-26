@@ -397,10 +397,49 @@ fn run_windows_video_loop(
 ) -> anyhow::Result<()> {
     use crate::platform::windows::capture_wgc::WgcGpuCapture;
     use crate::platform::windows::encoder_h264::HardwareH264Encoder;
+    use crate::platform::windows::encoder_nvenc::NvencD3d11Encoder;
+    use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
     use windows::Win32::Media::MediaFoundation::{
         MFShutdown, MFStartup, MFSTARTUP_NOSOCKET, MF_VERSION,
     };
     use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
+
+    enum ActiveEncoder {
+        Nvenc(NvencD3d11Encoder),
+        Mft(HardwareH264Encoder),
+    }
+
+    impl ActiveEncoder {
+        fn friendly_name(&self) -> &str {
+            match self {
+                ActiveEncoder::Nvenc(e) => &e.friendly_name,
+                ActiveEncoder::Mft(e) => &e.friendly_name,
+            }
+        }
+        fn sequence_header_annex_b(&self) -> Option<Vec<u8>> {
+            match self {
+                ActiveEncoder::Nvenc(e) => e.sequence_header_annex_b(),
+                ActiveEncoder::Mft(e) => e.sequence_header_annex_b(),
+            }
+        }
+        fn encode_texture(
+            &mut self,
+            tex: &ID3D11Texture2D,
+            ts_ms: u64,
+            stop: &AtomicBool,
+        ) -> anyhow::Result<Vec<(Vec<u8>, u32)>> {
+            match self {
+                ActiveEncoder::Nvenc(e) => e.encode_texture(tex, ts_ms),
+                ActiveEncoder::Mft(e) => e.encode_texture(tex, ts_ms, stop),
+            }
+        }
+        fn is_mft_dxgi_fatal(&self) -> bool {
+            match self {
+                ActiveEncoder::Mft(e) => e.using_dxgi && e.had_fatal_output_error(),
+                ActiveEncoder::Nvenc(_) => false,
+            }
+        }
+    }
 
     unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
@@ -414,17 +453,31 @@ fn run_windows_video_loop(
     let result = (|| -> anyhow::Result<()> {
         let mut capture = WgcGpuCapture::new(&target, width, height, fps)?;
         tracing::info!("WGC capture initialized ({width}x{height} @ {fps}fps)");
-        let mut encoder = HardwareH264Encoder::new(
+        let mut encoder = match NvencD3d11Encoder::new(
             &capture.d3d_device,
-            &capture.d3d_context,
             width,
             height,
             fps,
             cfg.video_bitrate_kbps,
-            true,
-        )?;
-        tracing::info!("Hardware encoder initialized: {}", encoder.friendly_name);
-        stats.set_encoder_name(&encoder.friendly_name);
+        ) {
+            Ok(nv) => ActiveEncoder::Nvenc(nv),
+            Err(e) => {
+                tracing::warn!(
+                    "Native NVENC D3D11 init failed ({e:#}); falling back to Media Foundation MFT"
+                );
+                ActiveEncoder::Mft(HardwareH264Encoder::new(
+                    &capture.d3d_device,
+                    &capture.d3d_context,
+                    width,
+                    height,
+                    fps,
+                    cfg.video_bitrate_kbps,
+                    true,
+                )?)
+            }
+        };
+        tracing::info!("Hardware encoder initialized: {}", encoder.friendly_name());
+        stats.set_encoder_name(encoder.friendly_name());
 
         let mut next_tick = Instant::now();
         let mut sent_sps_pps = false;
@@ -556,12 +609,12 @@ fn run_windows_video_loop(
             let ts_ms = session_epoch.elapsed().as_millis() as u64;
             let encoded = encoder.encode_texture(nv12_tex, ts_ms, &stop)?;
 
-            if !switched_to_staging && encoder.using_dxgi && encoder.had_fatal_output_error() {
+            if !switched_to_staging && encoder.is_mft_dxgi_fatal() {
                 switched_to_staging = true;
                 tracing::warn!(
                     "DXGI zero-copy encode failed with 0x8000FFFF; switching to staging NV12 buffer"
                 );
-                encoder = HardwareH264Encoder::new(
+                encoder = ActiveEncoder::Mft(HardwareH264Encoder::new(
                     &capture.d3d_device,
                     &capture.d3d_context,
                     width,
@@ -569,9 +622,9 @@ fn run_windows_video_loop(
                     fps,
                     cfg.video_bitrate_kbps,
                     false,
-                )?;
-                tracing::info!("Fallback encoder initialized: {}", encoder.friendly_name);
-                stats.set_encoder_name(&encoder.friendly_name);
+                )?);
+                tracing::info!("Fallback encoder initialized: {}", encoder.friendly_name());
+                stats.set_encoder_name(encoder.friendly_name());
                 if let Some(seq_blob) = encoder.sequence_header_annex_b() {
                     if let Some((sps, pps)) = flv::extract_sps_pps(&seq_blob) {
                         if let Some(hdr) = flv::build_avc_sequence_header(&sps, &pps) {

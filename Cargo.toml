@@ -20,6 +20,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ureq = { version = "2.12", default-features = false, features = ["native-tls", "json"] }
 
 [target.'cfg(windows)'.dependencies]
+moq-nvenc = "0.1.2"
 windows = { version = "0.58", features = [
     "Foundation",
     "Graphics_Capture",
