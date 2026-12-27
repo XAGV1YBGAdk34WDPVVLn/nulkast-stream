@@ -421,7 +421,14 @@ mod tests {
             }
             drv.frame_counter += 1;
             drv.bitstream_storage.clear();
-            if drv.frame_counter == 1 {
+            let forced_idr =
+                (p.encodePicFlags & (_NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_FORCEIDR as u32)) != 0;
+            let with_sps_pps =
+                (p.encodePicFlags & (_NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_OUTPUT_SPSPPS as u32)) != 0;
+            if drv.frame_counter == 1 || forced_idr {
+                if with_sps_pps {
+                    drv.bitstream_storage.extend_from_slice(&drv.sps_pps);
+                }
                 drv.bitstream_storage
                     .extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21]);
             } else {
@@ -605,6 +612,48 @@ mod tests {
             assert!(is_kf);
             assert_eq!(tag[0], 0x17);
             assert_eq!(lock_p.frameAvgQP, 22);
+
+            // Frame 2 (P-frame) followed by Frame 3 (forced IDR + SPS/PPS mid-GOP)
+            assert_eq!(
+                unsafe { mock_encode_pic(session, &mut pic_p) },
+                _NVENCSTATUS::NV_ENC_SUCCESS
+            );
+            assert_eq!(
+                unsafe { mock_lock_bs(session, &mut lock_p) },
+                _NVENCSTATUS::NV_ENC_SUCCESS
+            );
+            let slice2 = unsafe {
+                std::slice::from_raw_parts(
+                    lock_p.bitstreamBufferPtr as *const u8,
+                    lock_p.bitstreamSizeInBytes as usize,
+                )
+            };
+            let (_, is_kf2) = flv::build_avc_nalu_tag(slice2, 0).unwrap();
+            assert!(!is_kf2, "frame 2 without FORCEIDR must be P-frame");
+
+            pic_p.encodePicFlags = (_NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_FORCEIDR as u32)
+                | (_NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_OUTPUT_SPSPPS as u32);
+            assert_eq!(
+                unsafe { mock_encode_pic(session, &mut pic_p) },
+                _NVENCSTATUS::NV_ENC_SUCCESS
+            );
+            assert_eq!(
+                unsafe { mock_lock_bs(session, &mut lock_p) },
+                _NVENCSTATUS::NV_ENC_SUCCESS
+            );
+            let slice3 = unsafe {
+                std::slice::from_raw_parts(
+                    lock_p.bitstreamBufferPtr as *const u8,
+                    lock_p.bitstreamSizeInBytes as usize,
+                )
+            };
+            assert!(
+                flv::extract_sps_pps(slice3).is_some(),
+                "forced IDR with OUTPUT_SPSPPS must carry in-band SPS/PPS"
+            );
+            let (_, is_kf3) = flv::build_avc_nalu_tag(slice3, 0).unwrap();
+            assert!(is_kf3, "frame 3 with FORCEIDR must be IDR keyframe");
+
             assert_eq!(
                 unsafe { mock_ok_2(session, map_p.mappedResource) },
                 _NVENCSTATUS::NV_ENC_SUCCESS

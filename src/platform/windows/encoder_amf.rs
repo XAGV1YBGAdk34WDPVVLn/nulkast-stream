@@ -8,6 +8,7 @@ use crate::platform::amf_ffi::{
     AMFFactory, AmfEncoderCore, FnAmfInit, FnAmfQueryVersion, AMF_OK,
 };
 use anyhow::{anyhow, bail, Context, Result};
+use bytes::Bytes;
 use windows::core::{s, w, Interface};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
@@ -95,13 +96,23 @@ impl AmfD3d11Encoder {
         &mut self,
         nv12_texture: &ID3D11Texture2D,
         timestamp_ms: u64,
-        out_tags: &mut Vec<(Vec<u8>, u32, bool, u32)>,
-    ) -> Result<()> {
+        force_idr: bool,
+        need_seq_hdr: bool,
+        out_tags: &mut Vec<(Bytes, u32, bool, u32)>,
+    ) -> Result<Option<Bytes>> {
         let core = self
             .core
             .as_mut()
             .ok_or_else(|| anyhow!("AMF encoder closed"))?;
-        unsafe { core.encode_dx11_raw_into_flv(nv12_texture.as_raw(), timestamp_ms, out_tags) }
+        unsafe {
+            core.encode_dx11_raw_into_flv(
+                nv12_texture.as_raw(),
+                timestamp_ms,
+                force_idr,
+                need_seq_hdr,
+                out_tags,
+            )
+        }
     }
 }
 

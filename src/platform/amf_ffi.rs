@@ -9,7 +9,9 @@
 
 use crate::protocol::flv;
 use anyhow::{anyhow, bail, Result};
+use bytes::Bytes;
 use std::ffi::c_void;
+use std::time::Duration;
 
 pub type amf_long = i32;
 pub type amf_int32 = i32;
@@ -46,6 +48,9 @@ pub const AMF_RC_CBR: i64 = 1;
 pub const AMF_QUALITY_BALANCED: i64 = 0;
 pub const AMF_QUALITY_QUALITY: i64 = 2;
 pub const AMF_CODING_CABAC: i64 = 1;
+/// Official `AMF_VIDEO_ENCODER_PICTURE_TYPE_ENUM` from GPUOpen `VideoEncoderVCE.h`:
+/// NONE = 0, SKIP = 1, IDR = 2, I = 3, P = 4, B = 5.
+pub const AMF_PICTURE_TYPE_IDR: i64 = 2;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -313,8 +318,42 @@ unsafe impl Sync for AMFComponentVtbl {}
 unsafe impl Sync for AMFDataVtbl {}
 unsafe impl Sync for AMFBufferVtbl {}
 
+const fn utf16_lit<const N: usize>(s: &str) -> [u16; N] {
+    let bytes = s.as_bytes();
+    assert!(bytes.len() + 1 == N);
+    let mut out = [0u16; N];
+    let mut i = 0;
+    while i < bytes.len() {
+        out[i] = bytes[i] as u16;
+        i += 1;
+    }
+    out
+}
+
+const W_AVG_QP: [u16; 24] = utf16_lit("StatisticsFeedbackAvgQP");
+const W_FORCE_PIC: [u16; 17] = utf16_lit("ForcePictureType");
+const W_INSERT_SPS: [u16; 10] = utf16_lit("InsertSPS");
+const W_INSERT_PPS: [u16; 10] = utf16_lit("InsertPPS");
+const W_TARGET_BPS: [u16; 14] = utf16_lit("TargetBitrate");
+const W_PEAK_BPS: [u16; 12] = utf16_lit("PeakBitrate");
+const W_VBV_SIZE: [u16; 14] = utf16_lit("VBVBufferSize");
+const W_EXTRA_DATA: [u16; 10] = utf16_lit("ExtraData");
+
 fn to_wide_z(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// RAII release guard so wrapped D3D11 `AMFSurface` pointers never leak on early error returns.
+struct AmfDataGuard(*mut AMFData);
+
+impl Drop for AmfDataGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                ((*(*self.0).pVtbl).Release)(self.0);
+            }
+        }
+    }
 }
 
 /// Pure-Rust zero-copy AMD AMF D3D11 H.264 encoder core.
@@ -323,6 +362,7 @@ pub struct AmfEncoderCore {
     context: *mut AMFContext,
     encoder: *mut AMFComponent,
     frame_duration_100ns: i64,
+    query_timeout_supported: bool,
     pub friendly_name: String,
 }
 
@@ -365,7 +405,7 @@ impl AmfEncoderCore {
                 bail!("AMFFactory::CreateComponent(AMFVideoEncoderVCE_AVC) failed (AMF_RESULT={res})");
             }
 
-            let configure_res = (|| -> Result<()> {
+            let configure_res = (|| -> Result<bool> {
                 let set_prop = |name: &str, val: AMFVariantStruct| -> AMF_RESULT {
                     let w = to_wide_z(name);
                     ((*(*encoder).pVtbl).SetProperty)(encoder, w.as_ptr(), val)
@@ -408,8 +448,13 @@ impl AmfEncoderCore {
                 let _ = set_prop("VBVBufferSize", AMFVariantStruct::from_i64(bps));
                 let _ = set_prop("EnforceHRD", AMFVariantStruct::from_bool(true));
                 let _ = set_prop("FillerDataEnable", AMFVariantStruct::from_bool(false));
+                let _ = set_prop("MaxConsecutiveBPictures", AMFVariantStruct::from_i64(0));
                 let _ = set_prop("BPicturesPattern", AMFVariantStruct::from_i64(0));
                 let _ = set_prop("IDRPeriod", AMFVariantStruct::from_i64((fps * 2) as i64));
+                let _ = set_prop(
+                    "HeaderInsertionSpacing",
+                    AMFVariantStruct::from_i64((fps * 2) as i64),
+                );
                 let _ = set_prop("CABACEnable", AMFVariantStruct::from_i64(AMF_CODING_CABAC));
 
                 let vbaq_ok = set_prop("EnableVBAQ", AMFVariantStruct::from_bool(true)) == AMF_OK;
@@ -417,7 +462,8 @@ impl AmfEncoderCore {
                     set_prop("HighMotionQualityBoostEnable", AMFVariantStruct::from_bool(true))
                         == AMF_OK;
                 let _ = set_prop("StatisticsFeedback", AMFVariantStruct::from_bool(true));
-                let _ = set_prop("QueryTimeout", AMFVariantStruct::from_i64(16));
+                let query_timeout_supported =
+                    set_prop("QueryTimeout", AMFVariantStruct::from_i64(16)) == AMF_OK;
 
                 let res = ((*(*encoder).pVtbl).Init)(
                     encoder,
@@ -433,21 +479,25 @@ impl AmfEncoderCore {
                 let amf_min = (amf_version >> 32) & 0xFFFF;
                 let amf_rel = (amf_version >> 16) & 0xFFFF;
                 tracing::info!(
-                    "AMD AMF D3D11 initialized (AMF {amf_maj}.{amf_min}.{amf_rel}): {width}x{height} @ {fps}fps, CBR={bitrate_kbps}kbps, Quality, VBAQ={vbaq_ok}, HighMotionBoost={hmqb_ok}, 0 B-frames, 0 OpenCL"
+                    "AMD AMF D3D11 initialized (AMF {amf_maj}.{amf_min}.{amf_rel}): {width}x{height} @ {fps}fps, CBR={bitrate_kbps}kbps, Quality, VBAQ={vbaq_ok}, HighMotionBoost={hmqb_ok}, QueryTimeout={query_timeout_supported}, 0 B-frames, 0 OpenCL"
                 );
-                Ok(())
+                Ok(query_timeout_supported)
             })();
 
-            if let Err(e) = configure_res {
-                let _ = ((*(*encoder).pVtbl).Terminate)(encoder);
-                let _ = ((*(*encoder).pVtbl).Release)(encoder);
-                return Err(e);
-            }
+            let query_timeout_supported = match configure_res {
+                Ok(qt) => qt,
+                Err(e) => {
+                    let _ = ((*(*encoder).pVtbl).Terminate)(encoder);
+                    let _ = ((*(*encoder).pVtbl).Release)(encoder);
+                    return Err(e);
+                }
+            };
 
             Ok(Self {
                 context,
                 encoder,
                 frame_duration_100ns: 10_000_000 / (fps.max(1) as i64),
+                query_timeout_supported,
                 friendly_name: "AMD AMF D3D11 (Quality + VBAQ + High-Motion Boost)".to_string(),
             })
         })();
@@ -461,23 +511,20 @@ impl AmfEncoderCore {
 
     pub fn set_bitrate_kbps(&mut self, new_bitrate_kbps: u32) -> Result<()> {
         let bps = (new_bitrate_kbps.max(300) as i64) * 1000;
-        let w_tgt = to_wide_z("TargetBitrate");
-        let w_peak = to_wide_z("PeakBitrate");
-        let w_vbv = to_wide_z("VBVBufferSize");
         unsafe {
             let r1 = ((*(*self.encoder).pVtbl).SetProperty)(
                 self.encoder,
-                w_tgt.as_ptr(),
+                W_TARGET_BPS.as_ptr(),
                 AMFVariantStruct::from_i64(bps),
             );
             let _ = ((*(*self.encoder).pVtbl).SetProperty)(
                 self.encoder,
-                w_peak.as_ptr(),
+                W_PEAK_BPS.as_ptr(),
                 AMFVariantStruct::from_i64(bps),
             );
             let _ = ((*(*self.encoder).pVtbl).SetProperty)(
                 self.encoder,
-                w_vbv.as_ptr(),
+                W_VBV_SIZE.as_ptr(),
                 AMFVariantStruct::from_i64(bps),
             );
             if r1 != AMF_OK {
@@ -488,10 +535,9 @@ impl AmfEncoderCore {
     }
 
     pub fn sequence_header_annex_b(&self) -> Option<Vec<u8>> {
-        let w_extra = to_wide_z("ExtraData");
         let mut var = AMFVariantStruct::empty();
         let res = unsafe {
-            ((*(*self.encoder).pVtbl).GetProperty)(self.encoder, w_extra.as_ptr(), &mut var)
+            ((*(*self.encoder).pVtbl).GetProperty)(self.encoder, W_EXTRA_DATA.as_ptr(), &mut var)
         };
         if res != AMF_OK || var.variant_type != AMF_VARIANT_INTERFACE {
             return None;
@@ -527,12 +573,15 @@ impl AmfEncoderCore {
     }
 
     /// Submit one D3D11 NV12 texture pointer zero-copy and drain ready FLV AVC tags + hardware QP.
+    /// Returns an in-band FLV AVC sequence header if `need_seq_hdr` is true and SPS/PPS are found.
     pub unsafe fn encode_dx11_raw_into_flv(
         &mut self,
         dx11_tex_raw: *mut c_void,
         timestamp_ms: u64,
-        out_tags: &mut Vec<(Vec<u8>, u32, bool, u32)>,
-    ) -> Result<()> {
+        force_idr: bool,
+        need_seq_hdr: bool,
+        out_tags: &mut Vec<(Bytes, u32, bool, u32)>,
+    ) -> Result<Option<Bytes>> {
         let mut surface: *mut AMFSurface = std::ptr::null_mut();
         let res = ((*(*self.context).pVtbl).CreateSurfaceFromDX11Native)(
             self.context,
@@ -544,16 +593,37 @@ impl AmfEncoderCore {
             bail!("AMFContext::CreateSurfaceFromDX11Native failed (AMF_RESULT={res})");
         }
 
-        let data = surface as *mut AMFData;
+        let data_guard = AmfDataGuard(surface as *mut AMFData);
+        let data = data_guard.0;
         ((*(*data).pVtbl).SetPts)(data, (timestamp_ms as i64) * 10_000);
         ((*(*data).pVtbl).SetDuration)(data, self.frame_duration_100ns);
+        if force_idr {
+            let _ = ((*(*data).pVtbl).SetProperty)(
+                data,
+                W_FORCE_PIC.as_ptr(),
+                AMFVariantStruct::from_i64(AMF_PICTURE_TYPE_IDR),
+            );
+            let _ = ((*(*data).pVtbl).SetProperty)(
+                data,
+                W_INSERT_SPS.as_ptr(),
+                AMFVariantStruct::from_bool(true),
+            );
+            let _ = ((*(*data).pVtbl).SetProperty)(
+                data,
+                W_INSERT_PPS.as_ptr(),
+                AMFVariantStruct::from_bool(true),
+            );
+        }
 
+        let mut discovered_hdr: Option<Bytes> = None;
         let mut submit_res = ((*(*self.encoder).pVtbl).SubmitInput)(self.encoder, data);
         if submit_res == AMF_INPUT_FULL {
-            self.drain_outputs(out_tags)?;
+            if let Some(h) = self.drain_outputs(out_tags, need_seq_hdr)? {
+                discovered_hdr = Some(h);
+            }
             submit_res = ((*(*self.encoder).pVtbl).SubmitInput)(self.encoder, data);
         }
-        ((*(*data).pVtbl).Release)(data);
+        drop(data_guard);
 
         if submit_res != AMF_OK && submit_res != AMF_INPUT_FULL {
             return Err(anyhow!(
@@ -561,21 +631,36 @@ impl AmfEncoderCore {
             ));
         }
 
-        self.drain_outputs(out_tags)?;
-        Ok(())
+        if let Some(h) = self.drain_outputs(out_tags, need_seq_hdr && discovered_hdr.is_none())? {
+            discovered_hdr = Some(h);
+        }
+        Ok(discovered_hdr)
     }
 
-    unsafe fn drain_outputs(&mut self, out_tags: &mut Vec<(Vec<u8>, u32, bool, u32)>) -> Result<()> {
-        let w_avg_qp = to_wide_z("StatisticsFeedbackAvgQP");
-        for _ in 0..4 {
+    unsafe fn drain_outputs(
+        &mut self,
+        out_tags: &mut Vec<(Bytes, u32, bool, u32)>,
+        need_seq_hdr: bool,
+    ) -> Result<Option<Bytes>> {
+        let mut discovered_hdr: Option<Bytes> = None;
+        let mut repeat_polls = 0u32;
+        let mut drained = 0u32;
+
+        while drained < 4 {
             let mut out_data: *mut AMFData = std::ptr::null_mut();
             let res = ((*(*self.encoder).pVtbl).QueryOutput)(self.encoder, &mut out_data);
             if res == AMF_REPEAT || out_data.is_null() {
+                if !self.query_timeout_supported && out_tags.is_empty() && repeat_polls < 32 {
+                    repeat_polls += 1;
+                    std::thread::sleep(Duration::from_micros(250));
+                    continue;
+                }
                 break;
             }
             if res != AMF_OK {
                 bail!("AMFComponent::QueryOutput failed (AMF_RESULT={res})");
             }
+            drained += 1;
 
             let mut buf_ptr: *mut c_void = std::ptr::null_mut();
             let qi = ((*(*out_data).pVtbl).QueryInterface)(
@@ -591,7 +676,7 @@ impl AmfEncoderCore {
                 let ptr = ((*(*buf).pVtbl).GetNative)(buf) as *const u8;
 
                 let mut qp_var = AMFVariantStruct::empty();
-                let avg_qp = if ((*(*buf).pVtbl).GetProperty)(buf, w_avg_qp.as_ptr(), &mut qp_var)
+                let avg_qp = if ((*(*buf).pVtbl).GetProperty)(buf, W_AVG_QP.as_ptr(), &mut qp_var)
                     == AMF_OK
                     && qp_var.variant_type == AMF_VARIANT_INT64
                 {
@@ -602,15 +687,27 @@ impl AmfEncoderCore {
 
                 if !ptr.is_null() && size > 0 {
                     let slice = std::slice::from_raw_parts(ptr, size);
+                    if need_seq_hdr && discovered_hdr.is_none() {
+                        if let Some((sps, pps)) = flv::extract_sps_pps(slice) {
+                            if let Some(hdr) = flv::build_avc_sequence_header(&sps, &pps) {
+                                tracing::info!(
+                                    "Extracted in-band SPS/PPS from AMD AMF frame (sps={}B, pps={}B)",
+                                    sps.len(),
+                                    pps.len()
+                                );
+                                discovered_hdr = Some(Bytes::from(hdr));
+                            }
+                        }
+                    }
                     if let Some((tag, is_kf)) = flv::build_avc_nalu_tag(slice, 0) {
-                        out_tags.push((tag, ts_ms, is_kf, avg_qp));
+                        out_tags.push((Bytes::from(tag), ts_ms, is_kf, avg_qp));
                     }
                 }
                 ((*(*buf).pVtbl).Release)(buf);
             }
             ((*(*out_data).pVtbl).Release)(out_data);
         }
-        Ok(())
+        Ok(discovered_hdr)
     }
 }
 
@@ -727,6 +824,9 @@ mod tests {
         vtbl: *const AMFDataVtbl,
         pts: i64,
         duration: i64,
+        force_pic_type: i64,
+        insert_sps: bool,
+        insert_pps: bool,
     }
 
     unsafe extern "system" fn mock_surf_acquire(_: *mut AMFData) -> amf_long {
@@ -744,10 +844,17 @@ mod tests {
         8
     }
     unsafe extern "system" fn mock_surf_set_prop(
-        _: *mut AMFData,
-        _: *const u16,
-        _: AMFVariantStruct,
+        p: *mut AMFData,
+        name: *const u16,
+        val: AMFVariantStruct,
     ) -> AMF_RESULT {
+        let s = &mut *(p as *mut MockSurface);
+        match wstr_to_string(name).as_str() {
+            "ForcePictureType" => s.force_pic_type = val.data.int64_value,
+            "InsertSPS" => s.insert_sps = val.data.bool_value != 0,
+            "InsertPPS" => s.insert_pps = val.data.bool_value != 0,
+            _ => {}
+        }
         AMF_OK
     }
     unsafe extern "system" fn mock_surf_get_prop(
@@ -864,13 +971,21 @@ mod tests {
         data: *mut AMFData,
     ) -> AMF_RESULT {
         let c = &mut *(p as *mut MockComponent);
-        let pts = ((*(*data).pVtbl).GetPts)(data);
+        let surf = &*(data as *mut MockSurface);
+        let pts = surf.pts;
         c.frame_idx += 1;
-        let bytes = if c.frame_idx == 1 {
-            vec![0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21]
+        let forced_idr = surf.force_pic_type == AMF_PICTURE_TYPE_IDR;
+        let mut bytes = Vec::new();
+        if c.frame_idx == 1 || forced_idr {
+            if surf.insert_sps && surf.insert_pps {
+                bytes.extend_from_slice(&[
+                    0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2A, 0xAC, 0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80,
+                ]);
+            }
+            bytes.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21]);
         } else {
-            vec![0, 0, 0, 1, 0x41, 0x9A, 0x11, 0x22]
-        };
+            bytes.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x9A, 0x11, 0x22]);
+        }
         let buf = Box::into_raw(Box::new(MockBuffer {
             vtbl: &MOCK_BUF_VTBL,
             refcount: AtomicI32::new(1),
@@ -949,6 +1064,9 @@ mod tests {
             vtbl: &MOCK_SURF_VTBL,
             pts: 0,
             duration: 0,
+            force_pic_type: 0,
+            insert_sps: false,
+            insert_pps: false,
         })) as *mut AMFSurface;
         AMF_OK
     }
@@ -1043,8 +1161,10 @@ mod tests {
             assert_eq!(comp.props.get("QualityPreset"), Some(&AMF_QUALITY_QUALITY));
             assert_eq!(comp.props.get("RateControlMethod"), Some(&AMF_RC_CBR));
             assert_eq!(comp.props.get("TargetBitrate"), Some(&6_000_000));
+            assert_eq!(comp.props.get("MaxConsecutiveBPictures"), Some(&0));
             assert_eq!(comp.props.get("BPicturesPattern"), Some(&0));
             assert_eq!(comp.props.get("IDRPeriod"), Some(&120));
+            assert_eq!(comp.props.get("HeaderInsertionSpacing"), Some(&120));
             assert_eq!(comp.props.get("CABACEnable"), Some(&AMF_CODING_CABAC));
         }
 
@@ -1053,19 +1173,23 @@ mod tests {
         let (sps, pps) = flv::extract_sps_pps(&extra).expect("valid SPS/PPS");
         assert!(flv::build_avc_sequence_header(&sps, &pps).is_some());
 
-        // Encode 2 frames (IDR + P-frame) and verify FLV muxing + hardware QP
+        // Encode 3 frames: initial IDR, P-frame, then mid-GOP forced IDR with in-band SPS/PPS discovery
         let mut tags = Vec::new();
-        unsafe {
-            core.encode_dx11_raw_into_flv(0xCAFE as *mut c_void, 16, &mut tags)
+        let hdr_inband = unsafe {
+            core.encode_dx11_raw_into_flv(0xCAFE as *mut c_void, 16, false, false, &mut tags)
                 .unwrap();
-            core.encode_dx11_raw_into_flv(0xCAFE as *mut c_void, 33, &mut tags)
+            core.encode_dx11_raw_into_flv(0xCAFE as *mut c_void, 33, false, false, &mut tags)
                 .unwrap();
-        }
-        assert_eq!(tags.len(), 2);
+            core.encode_dx11_raw_into_flv(0xCAFE as *mut c_void, 50, true, true, &mut tags)
+                .unwrap()
+        };
+        assert_eq!(tags.len(), 3);
         assert!(tags[0].2, "first frame must be IDR keyframe");
         assert_eq!(tags[0].1, 16);
         assert_eq!(tags[0].3, 21, "hardware StatisticsFeedbackAvgQP");
         assert!(!tags[1].2, "second frame must be P-frame");
+        assert!(tags[2].2, "third frame with force_idr=true must be IDR keyframe");
+        assert!(hdr_inband.is_some(), "in-band SPS/PPS sequence header must be extracted");
 
         // Dynamic ABR bitrate update
         core.set_bitrate_kbps(4200).unwrap();

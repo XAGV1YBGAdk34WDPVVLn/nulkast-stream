@@ -1,7 +1,9 @@
 //! Native Windows Media Foundation AAC-LC Encoder (`CLSID_AACMFTEncoder`).
 //! Zero external libraries: 48 kHz Stereo 160 kbps AAC-LC matching Twitch ingest spec.
 
+use crate::protocol::flv;
 use anyhow::{Context, Result};
+use bytes::Bytes;
 use windows::core::GUID;
 use windows::Win32::Media::MediaFoundation::{
     IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, MFAudioFormat_AAC, MFAudioFormat_PCM,
@@ -104,8 +106,15 @@ impl WindowsAacEncoder {
         })
     }
 
-    /// Encode interleaved 16-bit stereo PCM (1024 stereo samples = 2048 i16s) into raw AAC-LC frames.
-    pub fn encode_pcm(&mut self, pcm_i16: &[i16], timestamp_ms: u64) -> Result<Vec<(Vec<u8>, u32)>> {
+    /// Encode interleaved 16-bit stereo PCM (1024 stereo samples = 2048 i16s) directly into
+    /// FLV AAC raw tags (`Bytes`), avoiding intermediate raw-AAC `Vec<u8>` allocations.
+    pub fn encode_pcm_into_flv(
+        &mut self,
+        pcm_i16: &[i16],
+        timestamp_ms: u64,
+        out_tags: &mut Vec<(Bytes, u32)>,
+    ) -> Result<()> {
+        out_tags.clear();
         let byte_len = (pcm_i16.len() * 2) as u32;
         if byte_len > 8192 {
             let fresh_buf: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(byte_len)? };
@@ -129,9 +138,8 @@ impl WindowsAacEncoder {
             self.in_sample.SetSampleDuration(duration_100ns)?;
         }
 
-        let mut frames = Vec::with_capacity(2);
         if unsafe { self.mft.ProcessInput(0, &self.in_sample, 0) }.is_err() {
-            self.drain_outputs(&mut frames)?;
+            self.drain_outputs(out_tags)?;
             unsafe {
                 self.mft
                     .ProcessInput(0, &self.in_sample, 0)
@@ -139,11 +147,11 @@ impl WindowsAacEncoder {
             }
         }
 
-        self.drain_outputs(&mut frames)?;
-        Ok(frames)
+        self.drain_outputs(out_tags)?;
+        Ok(())
     }
 
-    fn drain_outputs(&mut self, frames: &mut Vec<(Vec<u8>, u32)>) -> Result<()> {
+    fn drain_outputs(&mut self, out_tags: &mut Vec<(Bytes, u32)>) -> Result<()> {
         let _ = self.output_buf_size;
         loop {
             unsafe {
@@ -178,7 +186,7 @@ impl WindowsAacEncoder {
                     contig.Lock(&mut ptr, None, Some(&mut cur_len))?;
                     let slice = std::slice::from_raw_parts(ptr, cur_len as usize);
                     if !slice.is_empty() {
-                        frames.push((slice.to_vec(), ts_ms));
+                        out_tags.push((Bytes::from(flv::build_aac_raw_tag(slice)), ts_ms));
                     }
                     contig.Unlock()?;
                 }

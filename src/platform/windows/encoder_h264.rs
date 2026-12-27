@@ -52,6 +52,8 @@ const CODECAPI_AVENC_COMMON_QUALITY_VS_SPEED: GUID =
     GUID::from_u128(0x98332df8_03cd_476b_89fa_3f9e442dec9f);
 const CODECAPI_AVENC_COMMON_BUFFER_SIZE: GUID =
     GUID::from_u128(0x0db96574_b6a4_4c8b_8106_3773de0310cd);
+const CODECAPI_AVENC_VIDEO_FORCE_KEYFRAME: GUID =
+    GUID::from_u128(0x398c1b98_8353_475a_9ef2_8f265d260345);
 
 const MF_E_TRANSFORM_STREAM_CHANGE: i32 = 0xC00D6D61u32 as i32;
 const MF_E_TRANSFORM_NEED_MORE_INPUT: i32 = 0xC00D6D72u32 as i32;
@@ -91,6 +93,9 @@ pub struct HardwareH264Encoder {
     height: u32,
     provides_samples: bool,
     output_buf_size: u32,
+    reusable_in_samples: [Option<IMFSample>; 2],
+    reusable_staging_bufs: [Option<IMFMediaBuffer>; 2],
+    in_ring_idx: usize,
     reusable_out_sample: Option<IMFSample>,
     reusable_out_buf: Option<IMFMediaBuffer>,
     pending_need_input: u32,
@@ -470,6 +475,27 @@ impl HardwareH264Encoder {
             (out_stream_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
         let output_buf_size = out_stream_info.cbSize.max(512 * 1024);
 
+        let reusable_in_samples = [
+            Some(unsafe { MFCreateSample()? }),
+            Some(unsafe { MFCreateSample()? }),
+        ];
+        let reusable_staging_bufs = if !use_dxgi {
+            let nv12_bytes = ((width as usize * height as usize * 3) / 2) as u32;
+            let b0: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(nv12_bytes)? };
+            let b1: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(nv12_bytes)? };
+            unsafe {
+                if let Some(ref s0) = reusable_in_samples[0] {
+                    s0.AddBuffer(&b0)?;
+                }
+                if let Some(ref s1) = reusable_in_samples[1] {
+                    s1.AddBuffer(&b1)?;
+                }
+            }
+            [Some(b0), Some(b1)]
+        } else {
+            [None, None]
+        };
+
         let (reusable_out_sample, reusable_out_buf) = if !provides_samples {
             let s: IMFSample = unsafe { MFCreateSample()? };
             let b: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(output_buf_size)? };
@@ -500,6 +526,9 @@ impl HardwareH264Encoder {
             height,
             provides_samples,
             output_buf_size,
+            reusable_in_samples,
+            reusable_staging_bufs,
+            in_ring_idx: 0,
             reusable_out_sample,
             reusable_out_buf,
             pending_need_input: 0,
@@ -538,15 +567,35 @@ impl HardwareH264Encoder {
         }
     }
 
-    /// Submit an NV12 texture (via zero-copy DXGI or CPU staging buffer) and drain ready Annex-B H.264 packets.
+    /// Submit an NV12 texture (via zero-copy DXGI or reusable CPU staging ring) and drain ready Annex-B H.264 packets.
     pub fn encode_texture(
         &mut self,
         nv12_texture: &ID3D11Texture2D,
         timestamp_ms: u64,
+        force_idr: bool,
         stop: &AtomicBool,
     ) -> Result<Vec<(Vec<u8>, u32)>> {
-        let sample: IMFSample = unsafe { MFCreateSample()? };
-        let media_buf: IMFMediaBuffer = if let Some(ref staging) = self.staging_tex {
+        if force_idr {
+            if let Ok(codec_api) = self.mft.cast::<ICodecAPI>() {
+                let v_force = VARIANT::from(1u32);
+                unsafe {
+                    let _ = codec_api.SetValue(&CODECAPI_AVENC_VIDEO_FORCE_KEYFRAME, &v_force);
+                }
+            }
+        }
+
+        let slot = self.in_ring_idx;
+        self.in_ring_idx = (slot + 1) & 1;
+
+        let sample: IMFSample = if let Some(ref s) = self.reusable_in_samples[slot] {
+            s.clone()
+        } else {
+            let s: IMFSample = unsafe { MFCreateSample()? };
+            self.reusable_in_samples[slot] = Some(s.clone());
+            s
+        };
+
+        if let Some(ref staging) = self.staging_tex {
             unsafe {
                 self.d3d_context.CopyResource(staging, nv12_texture);
             }
@@ -559,29 +608,43 @@ impl HardwareH264Encoder {
             let w = self.width as usize;
             let h = self.height as usize;
             let total_bytes = (w * h * 3) / 2;
-            let mem_buf: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(total_bytes as u32)? };
+            let mem_buf: IMFMediaBuffer = if let Some(ref b) = self.reusable_staging_bufs[slot] {
+                b.clone()
+            } else {
+                let b: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(total_bytes as u32)? };
+                unsafe {
+                    sample.RemoveAllBuffers()?;
+                    sample.AddBuffer(&b)?;
+                }
+                self.reusable_staging_bufs[slot] = Some(b.clone());
+                b
+            };
             let copy_res = unsafe {
                 let mut dst: *mut u8 = std::ptr::null_mut();
                 mem_buf.Lock(&mut dst, None, None).and_then(|()| {
                     let src_base = mapped.pData as *const u8;
                     let src_pitch = mapped.RowPitch as usize;
-                    // Y plane
-                    for row in 0..h {
-                        std::ptr::copy_nonoverlapping(
-                            src_base.add(row * src_pitch),
-                            dst.add(row * w),
-                            w,
-                        );
-                    }
-                    // UV interleaved plane
-                    let uv_src = src_base.add(h * src_pitch);
-                    let uv_dst = dst.add(h * w);
-                    for row in 0..(h / 2) {
-                        std::ptr::copy_nonoverlapping(
-                            uv_src.add(row * src_pitch),
-                            uv_dst.add(row * w),
-                            w,
-                        );
+                    if src_pitch == w {
+                        std::ptr::copy_nonoverlapping(src_base, dst, total_bytes);
+                    } else {
+                        // Y plane
+                        for row in 0..h {
+                            std::ptr::copy_nonoverlapping(
+                                src_base.add(row * src_pitch),
+                                dst.add(row * w),
+                                w,
+                            );
+                        }
+                        // UV interleaved plane
+                        let uv_src = src_base.add(h * src_pitch);
+                        let uv_dst = dst.add(h * w);
+                        for row in 0..(h / 2) {
+                            std::ptr::copy_nonoverlapping(
+                                uv_src.add(row * src_pitch),
+                                uv_dst.add(row * w),
+                                w,
+                            );
+                        }
                     }
                     let _ = mem_buf.Unlock();
                     mem_buf.SetCurrentLength(total_bytes as u32)
@@ -591,7 +654,6 @@ impl HardwareH264Encoder {
                 self.d3d_context.Unmap(staging, 0);
             }
             copy_res?;
-            mem_buf
         } else {
             let dxgi_buf: IMFMediaBuffer = unsafe {
                 MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, nv12_texture, 0, false)
@@ -604,11 +666,13 @@ impl HardwareH264Encoder {
                     }
                 }
             }
-            dxgi_buf
-        };
+            unsafe {
+                sample.RemoveAllBuffers()?;
+                sample.AddBuffer(&dxgi_buf)?;
+            }
+        }
 
         unsafe {
-            sample.AddBuffer(&media_buf)?;
             sample.SetSampleTime((timestamp_ms as i64) * 10_000)?;
             sample.SetSampleDuration(self.frame_duration_100ns)?;
         }
@@ -837,6 +901,8 @@ impl Drop for HardwareH264Encoder {
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         }
+        self.reusable_in_samples = [None, None];
+        self.reusable_staging_bufs = [None, None];
         self.reusable_out_sample = None;
         self.reusable_out_buf = None;
         self.event_gen = None;

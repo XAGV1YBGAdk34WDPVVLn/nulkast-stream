@@ -96,6 +96,7 @@ pub enum WasapiSource {
 pub fn run_wasapi_capture(
     source: WasapiSource,
     ring: Arc<AudioRingBuffer>,
+    stats: Arc<crate::stats::StreamStats>,
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
     unsafe {
@@ -103,7 +104,7 @@ pub fn run_wasapi_capture(
     }
 
     while !stop.load(Ordering::Relaxed) {
-        if let Err(e) = capture_inner(source, &ring, &stop) {
+        if let Err(e) = capture_inner(source, &ring, &stats, &stop) {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -126,6 +127,7 @@ pub fn run_wasapi_capture(
 fn capture_inner(
     source: WasapiSource,
     ring: &AudioRingBuffer,
+    stats: &crate::stats::StreamStats,
     stop: &Arc<AtomicBool>,
 ) -> Result<()> {
     let enumerator: IMMDeviceEnumerator = unsafe {
@@ -144,7 +146,7 @@ fn capture_inner(
             .context("Failed to get default WASAPI audio endpoint")?
     };
 
-    let audio_client: IAudioClient = unsafe {
+    let mut audio_client: IAudioClient = unsafe {
         device
             .Activate(CLSCTX_ALL, None)
             .context("Failed to activate IAudioClient")?
@@ -167,7 +169,7 @@ fn capture_inner(
     };
     let bytes_per_sample = (mix_fmt.wBitsPerSample / 8) as usize;
 
-    // Prefer kernel event-driven WASAPI wakeup (0 polling CPU); fall back cleanly if rejected
+    // Prefer kernel event-driven WASAPI wakeup (0 polling CPU); re-activate fresh IAudioClient on fallback
     let mut event_guard: Option<EventGuard> = None;
     let mut using_event = false;
     let init_res = (|| -> Result<()> {
@@ -188,6 +190,12 @@ fn capture_inner(
                 event_guard = Some(guard);
                 return Ok(());
             }
+            // WASAPI permits Initialize only once per IAudioClient instance; activate a fresh one.
+            audio_client = unsafe {
+                device
+                    .Activate(CLSCTX_ALL, None)
+                    .context("Failed to re-activate IAudioClient for fallback")?
+            };
         }
         unsafe {
             audio_client
@@ -252,6 +260,22 @@ fn capture_inner(
                     capture_client
                         .GetBuffer(&mut data_ptr, &mut num_frames, &mut buf_flags, None, None)
                         .context("IAudioCaptureClient::GetBuffer failed")?;
+                }
+
+                let is_muted = match source {
+                    WasapiSource::DesktopLoopback => stats.game_muted.load(Ordering::Relaxed),
+                    WasapiSource::DefaultMicrophone => stats.mic_muted.load(Ordering::Relaxed),
+                };
+                if is_muted {
+                    unsafe {
+                        let _ = capture_client.ReleaseBuffer(num_frames);
+                    }
+                    packet_frames = unsafe {
+                        capture_client
+                            .GetNextPacketSize()
+                            .context("IAudioCaptureClient::GetNextPacketSize failed")?
+                    };
+                    continue;
                 }
 
                 let total_samples = (num_frames as usize) * channels;

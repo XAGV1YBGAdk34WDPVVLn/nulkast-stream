@@ -7,6 +7,7 @@ use crate::platform::CaptureTarget;
 use crate::protocol::flv;
 use crate::protocol::rtmp::RtmpPublisher;
 use crate::stats::{StreamState, StreamStats};
+use bytes::Bytes;
 use crossbeam_channel::{bounded, Receiver};
 #[cfg(windows)]
 use crossbeam_channel::Sender;
@@ -18,15 +19,15 @@ use std::time::{Duration, Instant};
 #[allow(dead_code)]
 #[derive(Debug)]
 enum OutPacket {
-    VideoSeqHeader(Vec<u8>),
-    AudioSeqHeader(Vec<u8>),
+    VideoSeqHeader(Bytes),
+    AudioSeqHeader(Bytes),
     VideoFrame {
-        tag: Vec<u8>,
+        tag: Bytes,
         ts_ms: u32,
         is_keyframe: bool,
     },
     AudioFrame {
-        tag: Vec<u8>,
+        tag: Bytes,
         ts_ms: u32,
     },
 }
@@ -61,6 +62,7 @@ impl StreamPipeline {
             cfg.dry_run_local_test
         );
         let stop = Arc::new(AtomicBool::new(false));
+        let force_idr = Arc::new(AtomicBool::new(false));
         let (pkt_tx, pkt_rx) = bounded::<OutPacket>(240);
         // Single shared monotonic clock for sample-accurate A/V sync (0 ms lip-sync drift)
         let session_epoch = Instant::now();
@@ -70,10 +72,11 @@ impl StreamPipeline {
         // 1. Network / Dry-Run Sink Thread
         {
             let stop = stop.clone();
+            let force_idr = force_idr.clone();
             let stats = stats.clone();
             let cfg = cfg.clone();
             handles.push(spawn_named("nk-net", move || {
-                run_network_loop(cfg, pkt_rx, stop, stats);
+                run_network_loop(cfg, pkt_rx, stop, force_idr, stats);
                 tracing::info!("Network thread exited");
             }));
         }
@@ -82,6 +85,7 @@ impl StreamPipeline {
         #[cfg(windows)]
         {
             let stop_v = stop.clone();
+            let force_idr_v = force_idr.clone();
             let stats_v = stats.clone();
             let cfg_v = cfg.clone();
             let tx_v = pkt_tx.clone();
@@ -93,6 +97,7 @@ impl StreamPipeline {
                     session_epoch,
                     tx_v,
                     stop_v.clone(),
+                    force_idr_v,
                     stats_v.clone(),
                 ) {
                     tracing::error!("Video pipeline error: {e:#}");
@@ -204,13 +209,15 @@ impl HighResWaitableTimer {
 
     fn wait_until(&self, deadline: Instant, stop: &AtomicBool, spin_margin: Duration) {
         use windows::Win32::System::Threading::{SetWaitableTimer, WaitForSingleObject};
+        // Avoid invoking a second kernel wait for sub-quantum remainders (~450 us on Win10/11).
+        const MIN_KERNEL_SLEEP: Duration = Duration::from_micros(450);
         while !stop.load(Ordering::Relaxed) {
             let now = Instant::now();
             if now >= deadline {
                 break;
             }
             let remaining = deadline - now;
-            if remaining > spin_margin {
+            if remaining > spin_margin + MIN_KERNEL_SLEEP {
                 let sleep_dur = remaining - spin_margin;
                 if !self.0.is_invalid() && !self.0 .0.is_null() {
                     let due_100ns = -((sleep_dur.as_nanos() / 100).max(1) as i64);
@@ -249,6 +256,7 @@ fn run_network_loop(
     cfg: AppConfig,
     rx: Receiver<OutPacket>,
     stop: Arc<AtomicBool>,
+    force_idr: Arc<AtomicBool>,
     stats: Arc<StreamStats>,
 ) {
     let (width, height) = cfg.preset.dimensions();
@@ -289,8 +297,9 @@ fn run_network_loop(
         return;
     }
 
-    let mut cached_video_hdr: Option<Vec<u8>> = None;
-    let mut cached_audio_hdr: Option<Vec<u8>> = Some(flv::build_aac_sequence_header_48k_stereo());
+    let mut cached_video_hdr: Option<Bytes> = None;
+    let mut cached_audio_hdr: Option<Bytes> =
+        Some(Bytes::from(flv::build_aac_sequence_header_48k_stereo()));
     let mut backoff_secs = 1u64;
 
     while !stop.load(Ordering::Relaxed) {
@@ -299,19 +308,29 @@ fn run_network_loop(
             format!("Connecting to {}...", cfg.ingest_url),
         );
 
+        let active_video_kbps = {
+            let t = stats.target_bitrate_kbps();
+            if t > 0 {
+                t
+            } else {
+                cfg.video_bitrate_kbps
+            }
+        };
+
         let mut publisher = match RtmpPublisher::connect_and_publish(
             &cfg.ingest_url,
             &cfg.stream_key,
             width,
             height,
             fps,
-            cfg.video_bitrate_kbps,
+            active_video_kbps,
             cfg.audio_bitrate_kbps,
         ) {
             Ok(p) => {
                 backoff_secs = 1;
+                force_idr.store(true, Ordering::Relaxed);
                 tracing::info!(
-                    "RTMP connected and publishing to {} ({width}x{height} @ {fps}fps)",
+                    "RTMP connected and publishing to {} ({width}x{height} @ {fps}fps, {active_video_kbps}kbps)",
                     cfg.ingest_url
                 );
                 stats.set_state(StreamState::Live, "Streaming live to Twitch (RTMPS)");
@@ -367,6 +386,7 @@ fn run_network_loop(
         let mut send_ms_max: f64 = 0.0;
         let mut poll_ms_max: f64 = 0.0;
         let mut q_max: usize = 0;
+        let mut net_err = false;
 
         while !stop.load(Ordering::Relaxed) {
             if last_poll.elapsed() >= Duration::from_millis(1000) {
@@ -381,6 +401,7 @@ fn run_network_loop(
                     tracing::warn!("Slow RTMP poll_server: {p_ms:.1}ms");
                 }
                 if let Err(e) = poll_res {
+                    net_err = true;
                     tracing::warn!("RTMP server poll error, reconnecting: {e:#}");
                     stats.set_state(
                         StreamState::Reconnecting,
@@ -464,6 +485,7 @@ fn run_network_loop(
                             stats.bytes_sent.fetch_add(n as u64, Ordering::Relaxed);
                         }
                         Err(e) => {
+                            net_err = true;
                             tracing::warn!("RTMP send error, reconnecting: {e:#}");
                             stats.set_state(
                                 StreamState::Reconnecting,
@@ -508,6 +530,9 @@ fn run_network_loop(
             }
         }
 
+        if !net_err {
+            publisher.disconnect_cleanly();
+        }
         tracing::info!(
             "RTMP session summary: video_hdrs_sent={video_hdrs_sent}, video_frames_sent={video_frames_sent}, audio_frames_sent={audio_frames_sent}, skipped_before_hdr={skipped_before_hdr}, skipped_before_kf={skipped_before_kf}"
         );
@@ -522,6 +547,7 @@ fn run_windows_video_loop(
     session_epoch: Instant,
     tx: Sender<OutPacket>,
     stop: Arc<AtomicBool>,
+    force_idr: Arc<AtomicBool>,
     stats: Arc<StreamStats>,
 ) -> anyhow::Result<()> {
     use crate::platform::windows::capture_wgc::WgcGpuCapture;
@@ -561,10 +587,11 @@ fn run_windows_video_loop(
         let timer = HighResWaitableTimer::new();
         let mut sent_sps_pps = false;
         let mut drop_until_keyframe = false;
+        let mut requested_recovery_idr = false;
         let mut captured_frames: u64 = 0;
         let mut encoded_packets: u64 = 0;
         let mut keyframes: u64 = 0;
-        let mut flv_tags: Vec<(Vec<u8>, u32, bool, u32)> = Vec::with_capacity(4);
+        let mut flv_tags: Vec<(Bytes, u32, bool, u32)> = Vec::with_capacity(4);
 
         if let Some(hdr) = encoder.avc_sequence_header() {
             let _ = tx.send(OutPacket::VideoSeqHeader(hdr));
@@ -695,7 +722,12 @@ fn run_windows_video_loop(
             captured_frames += 1;
 
             let ts_ms = session_epoch.elapsed().as_millis() as u64;
-            if let Some(new_hdr) = encoder.encode_to_flv(
+            if drop_until_keyframe && !requested_recovery_idr && tx.len() < 180 {
+                force_idr.store(true, Ordering::Relaxed);
+                requested_recovery_idr = true;
+            }
+            let req_idr = force_idr.swap(false, Ordering::Relaxed);
+            let (new_hdr_opt, name_changed) = encoder.encode_to_flv(
                 &d3d_device,
                 &d3d_context,
                 nv12_tex,
@@ -704,11 +736,15 @@ fn run_windows_video_loop(
                 height,
                 fps,
                 abr.current_kbps(),
+                req_idr,
                 !sent_sps_pps,
                 &stop,
                 &mut flv_tags,
-            )? {
+            )?;
+            if name_changed {
                 stats.set_encoder_name(encoder.friendly_name());
+            }
+            if let Some(new_hdr) = new_hdr_opt {
                 let _ = tx.send(OutPacket::VideoSeqHeader(new_hdr));
                 sent_sps_pps = true;
             }
@@ -756,6 +792,7 @@ fn run_windows_video_loop(
                             tx.len()
                         );
                         drop_until_keyframe = false;
+                        requested_recovery_idr = false;
                         dropped_in_burst = 0;
                         stats.frames_encoded.fetch_add(1, Ordering::Relaxed);
                         fps_window_frames += 1;
@@ -765,6 +802,7 @@ fn run_windows_video_loop(
                     }
                 } else if tx.try_send(pkt).is_err() {
                     drop_until_keyframe = true;
+                    requested_recovery_idr = false;
                     drop_events += 1;
                     dropped_in_burst = 1;
                     tracing::warn!(
@@ -902,9 +940,9 @@ fn run_windows_audio_loop(
 
     let result = (|| -> anyhow::Result<()> {
         let mut aac = WindowsAacEncoder::new(cfg.audio_bitrate_kbps)?;
-        let _ = tx.send(OutPacket::AudioSeqHeader(
+        let _ = tx.send(OutPacket::AudioSeqHeader(Bytes::from(
             flv::build_aac_sequence_header_48k_stereo(),
-        ));
+        )));
 
         const MAX_AUDIO_QUEUE_SAMPLES: usize = 9_600; // ~100 ms of 48 kHz stereo
         let game_ring = Arc::new(AudioRingBuffer::new(MAX_AUDIO_QUEUE_SAMPLES));
@@ -914,21 +952,24 @@ fn run_windows_audio_loop(
         if cfg.audio_mode != AudioCaptureMode::Disabled {
             let s = stop.clone();
             let r = game_ring.clone();
+            let st = stats.clone();
             child_threads.push(spawn_named("nk-wasapi-game", move || {
-                let _ = run_wasapi_capture(WasapiSource::DesktopLoopback, r, s);
+                let _ = run_wasapi_capture(WasapiSource::DesktopLoopback, r, st, s);
             }));
         }
         if cfg.mic_enabled {
             let s = stop.clone();
             let r = mic_ring.clone();
+            let st = stats.clone();
             child_threads.push(spawn_named("nk-wasapi-mic", move || {
-                let _ = run_wasapi_capture(WasapiSource::DefaultMicrophone, r, s);
+                let _ = run_wasapi_capture(WasapiSource::DefaultMicrophone, r, st, s);
             }));
         }
 
         let mut game_frame = vec![0.0f32; AAC_FRAME_SAMPLES * 2];
         let mut mic_frame = vec![0.0f32; AAC_FRAME_SAMPLES * 2];
         let mut mixed_i16 = Vec::with_capacity(AAC_FRAME_SAMPLES * 2);
+        let mut aac_tags: Vec<(Bytes, u32)> = Vec::with_capacity(2);
         let mut mixer = AudioMixer::new();
         let timer = HighResWaitableTimer::new();
 
@@ -984,9 +1025,8 @@ fn run_windows_audio_loop(
             let ts_ms = (audio_frame_idx * 1024 * 1000) / 48_000;
             audio_frame_idx += 1;
 
-            if let Ok(frames) = aac.encode_pcm(&mixed_i16, ts_ms) {
-                for (raw_aac, pkt_ts) in frames {
-                    let tag = flv::build_aac_raw_tag(&raw_aac);
+            if aac.encode_pcm_into_flv(&mixed_i16, ts_ms, &mut aac_tags).is_ok() {
+                for (tag, pkt_ts) in aac_tags.drain(..) {
                     if tx.try_send(OutPacket::AudioFrame { tag, ts_ms: pkt_ts }).is_ok() {
                         aac_sent_win += 1;
                     } else {

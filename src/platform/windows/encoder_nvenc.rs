@@ -11,6 +11,7 @@ use crate::platform::nvenc_abi::{
 use crate::platform::nvenc_ffi::*;
 use crate::protocol::flv;
 use anyhow::{anyhow, bail, Context, Result};
+use bytes::Bytes;
 use std::ffi::c_void;
 use std::time::Instant;
 use windows::core::{s, w, Interface};
@@ -266,9 +267,9 @@ impl NvencD3d11Encoder {
         Ok(())
     }
 
-    fn step_down_to_p4(&mut self, avg_ms: f64) {
+    fn step_down_to_p4(&mut self, avg_ms: f64) -> bool {
         let Some(reconf) = self.api.nvEncReconfigureEncoder else {
-            return;
+            return false;
         };
         let prev_preset = self.init_params.presetGUID;
         self.init_params.presetGUID = NV_ENC_PRESET_P4_GUID;
@@ -285,9 +286,11 @@ impl NvencD3d11Encoder {
             tracing::warn!(
                 "NVENC overload guard triggered (avg_enc={avg_ms:.1}ms): stepped preset P5 -> P4"
             );
+            true
         } else {
             self.init_params.presetGUID = prev_preset;
             tracing::warn!("NVENC overload P5 -> P4 reconfigure failed: {st:?}");
+            false
         }
     }
 
@@ -340,14 +343,16 @@ impl NvencD3d11Encoder {
         Ok(reg_params.registeredResource)
     }
 
-    /// Encode a D3D11 NV12 texture directly into FLV AVC NALU tag(s) using a reusable
-    /// internal bitstream scratch buffer (1 heap allocation per frame for the outgoing tag).
+    /// Encode a D3D11 NV12 texture directly into FLV AVC NALU tag(s) (`Bytes`).
+    /// Returns `(discovered_inband_seq_hdr, friendly_name_changed)`.
     pub fn encode_into_flv(
         &mut self,
         nv12_texture: &ID3D11Texture2D,
         timestamp_ms: u64,
-        out_tags: &mut Vec<(Vec<u8>, u32, bool, u32)>,
-    ) -> Result<()> {
+        force_idr: bool,
+        need_seq_hdr: bool,
+        out_tags: &mut Vec<(Bytes, u32, bool, u32)>,
+    ) -> Result<(Option<Bytes>, bool)> {
         let registered = self.get_or_register_texture(nv12_texture)?;
         let map_fn = self
             .api
@@ -381,6 +386,7 @@ impl NvencD3d11Encoder {
         let mapped = map_params.mappedResource;
 
         let hw_t0 = Instant::now();
+        let mut discovered_hdr: Option<Bytes> = None;
         let result = (|| -> Result<()> {
             let mut pic_params: NV_ENC_PIC_PARAMS =
                 unsafe { std::mem::MaybeUninit::zeroed().assume_init() };
@@ -394,6 +400,10 @@ impl NvencD3d11Encoder {
             pic_params.pictureStruct = _NV_ENC_PIC_STRUCT::NV_ENC_PIC_STRUCT_FRAME;
             pic_params.inputTimeStamp = timestamp_ms;
             pic_params.inputDuration = self.frame_duration_ms;
+            if force_idr {
+                pic_params.encodePicFlags = (_NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_FORCEIDR as u32)
+                    | (_NV_ENC_PIC_FLAGS::NV_ENC_PIC_FLAG_OUTPUT_SPSPPS as u32);
+            }
 
             let st = unsafe { encode_fn(self.session, &mut pic_params) };
             if st != NVENC_OK {
@@ -418,8 +428,20 @@ impl NvencD3d11Encoder {
                         lock_params.bitstreamSizeInBytes as usize,
                     )
                 };
+                if need_seq_hdr {
+                    if let Some((sps, pps)) = flv::extract_sps_pps(slice) {
+                        if let Some(hdr) = flv::build_avc_sequence_header(&sps, &pps) {
+                            tracing::info!(
+                                "Extracted in-band SPS/PPS from NVENC frame (sps={}B, pps={}B)",
+                                sps.len(),
+                                pps.len()
+                            );
+                            discovered_hdr = Some(Bytes::from(hdr));
+                        }
+                    }
+                }
                 if let Some((tag, is_keyframe)) = flv::build_avc_nalu_tag(slice, 0) {
-                    out_tags.push((tag, ts, is_keyframe, avg_qp));
+                    out_tags.push((Bytes::from(tag), ts, is_keyframe, avg_qp));
                 }
             }
             let _ = unsafe { unlock_fn(self.session, self.bitstream_buf) };
@@ -430,13 +452,14 @@ impl NvencD3d11Encoder {
         unsafe {
             let _ = unmap_fn(self.session, mapped);
         }
+        let mut name_changed = false;
         if result.is_ok() {
             let hw_ms = hw_t0.elapsed().as_secs_f64() * 1000.0;
             if let Some(avg_ms) = self.overload_guard.record_ms(hw_ms) {
-                self.step_down_to_p4(avg_ms);
+                name_changed = self.step_down_to_p4(avg_ms);
             }
         }
-        result
+        result.map(|()| (discovered_hdr, name_changed))
     }
 }
 

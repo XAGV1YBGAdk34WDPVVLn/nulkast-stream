@@ -454,10 +454,14 @@ impl WgcGpuCapture {
                         content_size,
                     );
                 }
-                let _ = self.ensure_video_processor(
+                self.ensure_video_processor(
                     content_size.Width as u32,
                     content_size.Height as u32,
-                );
+                )?;
+                // Drop this pre-resize frame (still backed by the old pool dimensions) and
+                // hold the previous clean NV12 frame for 1 tick until the recreated pool delivers.
+                let _ = frame.Close();
+                return Ok(self.current_nv12_texture());
             }
 
             let surface = frame.Surface()?;
@@ -786,6 +790,12 @@ fn create_video_processor(
             },
         },
     };
+    let src_rect = RECT {
+        left: 0,
+        top: 0,
+        right: src_w as i32,
+        bottom: src_h as i32,
+    };
     let (l, t, r, b) = crate::platform::compute_letterbox_rect(src_w, src_h, out_w, out_h);
     let dest_rect = RECT {
         left: l,
@@ -798,6 +808,7 @@ fn create_video_processor(
         video_context.VideoProcessorSetStreamColorSpace(&processor, 0, &in_cs);
         video_context.VideoProcessorSetOutputColorSpace(&processor, &out_cs);
         video_context.VideoProcessorSetOutputBackgroundColor(&processor, false, &black);
+        video_context.VideoProcessorSetStreamSourceRect(&processor, 0, true, Some(&src_rect));
         video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&dest_rect));
     }
 

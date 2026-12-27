@@ -116,18 +116,21 @@ pub enum PcmSampleFormat {
 pub fn decode_pcm_bytes(bytes: &[u8], fmt: PcmSampleFormat, out: &mut Vec<f32>) {
     match fmt {
         PcmSampleFormat::Float32 => {
+            out.reserve(bytes.len() / 4);
             for chunk in bytes.chunks_exact(4) {
                 let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 out.push(v);
             }
         }
         PcmSampleFormat::Int16 => {
+            out.reserve(bytes.len() / 2);
             for chunk in bytes.chunks_exact(2) {
                 let v = i16::from_le_bytes([chunk[0], chunk[1]]);
                 out.push(v as f32 / 32_768.0);
             }
         }
         PcmSampleFormat::Int24 => {
+            out.reserve(bytes.len() / 3);
             for chunk in bytes.chunks_exact(3) {
                 // Sign-extend 24-bit signed little-endian integer into i32
                 let raw = (chunk[0] as u32) | ((chunk[1] as u32) << 8) | ((chunk[2] as u32) << 16);
@@ -136,6 +139,7 @@ pub fn decode_pcm_bytes(bytes: &[u8], fmt: PcmSampleFormat, out: &mut Vec<f32>) 
             }
         }
         PcmSampleFormat::Int32 => {
+            out.reserve(bytes.len() / 4);
             for chunk in bytes.chunks_exact(4) {
                 let v = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 out.push(v as f32 / 2_147_483_648.0);

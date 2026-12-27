@@ -9,6 +9,7 @@ use super::encoder_nvenc::NvencD3d11Encoder;
 use crate::platform::{VENDOR_AMD, VENDOR_NVIDIA};
 use crate::protocol::flv;
 use anyhow::Result;
+use bytes::Bytes;
 use std::sync::atomic::AtomicBool;
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
@@ -135,7 +136,7 @@ impl VideoEncoder {
     }
 
     /// Return the FLV AVC Sequence Header (`AVCDecoderConfigurationRecord`) if exposed by the encoder.
-    pub fn avc_sequence_header(&self) -> Option<Vec<u8>> {
+    pub fn avc_sequence_header(&self) -> Option<Bytes> {
         let blob = match self {
             VideoEncoder::Nvenc(e) => e.sequence_header_annex_b(),
             VideoEncoder::Amf(e) => e.sequence_header_annex_b(),
@@ -148,7 +149,7 @@ impl VideoEncoder {
             sps.len(),
             pps.len()
         );
-        flv::build_avc_sequence_header(&sps, &pps)
+        flv::build_avc_sequence_header(&sps, &pps).map(Bytes::from)
     }
 
     pub fn set_bitrate_kbps(&mut self, kbps: u32) -> Result<()> {
@@ -160,7 +161,7 @@ impl VideoEncoder {
     }
 
     /// Encode one NV12 GPU texture into FLV AVC NALU tags appended to `out_tags`.
-    /// Returns `Ok(Some(avc_seq_hdr))` if a new sequence header was discovered.
+    /// Returns `Ok((discovered_seq_hdr, encoder_name_changed))`.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_to_flv(
         &mut self,
@@ -172,25 +173,25 @@ impl VideoEncoder {
         height: u32,
         fps: u32,
         bitrate_kbps: u32,
+        force_idr: bool,
         need_seq_hdr: bool,
         stop: &AtomicBool,
-        out_tags: &mut Vec<(Vec<u8>, u32, bool, u32)>,
-    ) -> Result<Option<Vec<u8>>> {
+        out_tags: &mut Vec<(Bytes, u32, bool, u32)>,
+    ) -> Result<(Option<Bytes>, bool)> {
         out_tags.clear();
         match self {
             VideoEncoder::Nvenc(e) => {
-                e.encode_into_flv(tex, ts_ms, out_tags)?;
-                Ok(None)
+                e.encode_into_flv(tex, ts_ms, force_idr, need_seq_hdr, out_tags)
             }
             VideoEncoder::Amf(e) => {
-                e.encode_into_flv(tex, ts_ms, out_tags)?;
-                Ok(None)
+                let hdr = e.encode_into_flv(tex, ts_ms, force_idr, need_seq_hdr, out_tags)?;
+                Ok((hdr, false))
             }
             VideoEncoder::Mft {
                 enc,
                 switched_to_staging,
             } => {
-                let packets = enc.encode_texture(tex, ts_ms, stop)?;
+                let packets = enc.encode_texture(tex, ts_ms, force_idr, stop)?;
                 if !*switched_to_staging && enc.using_dxgi && enc.had_fatal_output_error() {
                     *switched_to_staging = true;
                     tracing::warn!(
@@ -209,8 +210,9 @@ impl VideoEncoder {
                     let hdr = enc
                         .sequence_header_annex_b()
                         .and_then(|b| flv::extract_sps_pps(&b))
-                        .and_then(|(s, p)| flv::build_avc_sequence_header(&s, &p));
-                    return Ok(hdr);
+                        .and_then(|(s, p)| flv::build_avc_sequence_header(&s, &p))
+                        .map(Bytes::from);
+                    return Ok((hdr, true));
                 }
 
                 let mut discovered_hdr = None;
@@ -223,15 +225,15 @@ impl VideoEncoder {
                                     sps.len(),
                                     pps.len()
                                 );
-                                discovered_hdr = Some(hdr);
+                                discovered_hdr = Some(Bytes::from(hdr));
                             }
                         }
                     }
                     if let Some((tag, is_keyframe)) = flv::build_avc_nalu_tag(&annex_b, 0) {
-                        out_tags.push((tag, pkt_ts_ms, is_keyframe, 0));
+                        out_tags.push((Bytes::from(tag), pkt_ts_ms, is_keyframe, 0));
                     }
                 }
-                Ok(discovered_hdr)
+                Ok((discovered_hdr, false))
             }
         }
     }

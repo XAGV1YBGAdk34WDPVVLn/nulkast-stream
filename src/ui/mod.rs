@@ -371,7 +371,9 @@ impl eframe::App for NulKastApp {
                     ui.add_space(4.0);
                     if ui
                         .small_button("Open Log")
-                        .on_hover_text(format!("Open {}", AppConfig::log_path().display()))
+                        .on_hover_ui(|ui| {
+                            ui.label(format!("Open {}", AppConfig::log_path().display()));
+                        })
                         .clicked()
                     {
                         self.open_log_file(ctx);
@@ -430,7 +432,7 @@ impl eframe::App for NulKastApp {
                         .color(Color32::WHITE),
                 )
                 .fill(btn_color)
-                .min_size(Vec2::new(145.0, 36.0));
+                .min_size(Vec2::new(140.0, 36.0));
 
                 if ui.add_enabled(!stopping, btn).clicked() {
                     if running {
@@ -440,50 +442,65 @@ impl eframe::App for NulKastApp {
                     }
                 }
 
-                ui.add_space(12.0);
+                ui.add_space(10.0);
                 ui.vertical(|ui| {
+                    ui.set_width(ui.available_width());
                     let up = self.stats.uptime_secs();
                     let h = up / 3600;
                     let m = (up % 3600) / 60;
                     let s = up % 60;
                     let cur_bps = self.stats.bitrate_kbps();
                     let tgt_bps = self.stats.target_bitrate_kbps();
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(5.5, 2.0);
+                        let sep = |ui: &mut egui::Ui| {
+                            ui.label(
+                                RichText::new("|")
+                                    .color(Color32::from_rgb(90, 96, 110)),
+                            );
+                        };
                         ui.label(format!("Time: {h:02}:{m:02}:{s:02}"));
-                        ui.separator();
+                        sep(ui);
                         ui.label(format!("FPS: {:.1}", self.stats.fps()));
-                        ui.separator();
+                        sep(ui);
                         if tgt_bps > 0 && tgt_bps < self.cfg.video_bitrate_kbps {
-                            ui.label(format!("Bitrate: {cur_bps} / {tgt_bps} kbps"));
+                            ui.label(format!("Bitrate: {cur_bps}/{tgt_bps} kbps"));
                         } else {
                             ui.label(format!("Bitrate: {cur_bps} kbps"));
                         }
-                        ui.separator();
+                        sep(ui);
                         ui.label(format!("Encode: {:.1} ms", self.stats.encode_ms()));
-                        ui.separator();
+                        sep(ui);
                         ui.label(format!(
                             "Dropped: {}",
                             self.stats.frames_dropped.load(Ordering::Relaxed)
                         ));
                         if let Some(vc) = self.twitch_viewer_count {
-                            ui.separator();
-                            ui.label(format!("Viewers: {vc}"));
+                            sep(ui);
+                            ui.label(
+                                RichText::new(format!("Viewers: {vc}"))
+                                    .color(Color32::from_rgb(205, 180, 255)),
+                            );
                         }
                     });
-                    ui.label(
-                        RichText::new(format!(
-                            "{}  |  Encoder: {}",
-                            self.stats.status_message(),
-                            self.stats.encoder_name()
-                        ))
-                        .size(11.5)
-                        .color(Color32::from_rgb(185, 192, 206)),
+                    let status_line = self
+                        .stats
+                        .with_status_and_encoder(|s, e| format!("{s}  |  Encoder: {e}"));
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&status_line)
+                                .size(11.5)
+                                .color(Color32::from_rgb(185, 192, 206)),
+                        )
+                        .truncate(),
                     )
-                    .on_hover_text(format!(
-                        "{}\nLog file: {}",
-                        self.stats.status_message(),
-                        crate::config::AppConfig::log_path().display()
-                    ));
+                    .on_hover_ui(|ui| {
+                        ui.label(&status_line);
+                        ui.label(format!(
+                            "Log file: {}",
+                            crate::config::AppConfig::log_path().display()
+                        ));
+                    });
                 });
             });
             ui.add_space(6.0);
@@ -500,9 +517,10 @@ impl eframe::App for NulKastApp {
                                 .get(self.selected_source_idx)
                                 .map(|s| s.label.as_str())
                                 .unwrap_or("No windows found");
-                            let display_label = crate::platform::truncate_label(current_label, 62);
+                            let display_label = crate::platform::truncate_label(current_label, 72);
+                            let combo_w = (ui.available_width() - 74.0).clamp(240.0, 560.0);
                             egui::ComboBox::from_id_salt("capture_source")
-                                .width(460.0)
+                                .width(combo_w)
                                 .truncate()
                                 .selected_text(display_label)
                                 .show_ui(ui, |ui| {
@@ -618,8 +636,9 @@ impl eframe::App for NulKastApp {
                                 .find(|s| s.url == self.cfg.ingest_url)
                                 .map(|s| s.name)
                                 .unwrap_or("Custom RTMP(S)");
+                            let field_w = (ui.available_width() - 8.0).clamp(240.0, 480.0);
                             egui::ComboBox::from_id_salt("ingest_server")
-                                .width(380.0)
+                                .width(field_w)
                                 .truncate()
                                 .selected_text(selected_name)
                                 .show_ui(ui, |ui| {
@@ -640,9 +659,10 @@ impl eframe::App for NulKastApp {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.label("Ingest URL:   ");
+                            let field_w = (ui.available_width() - 8.0).clamp(240.0, 480.0);
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.cfg.ingest_url)
-                                    .desired_width(380.0)
+                                    .desired_width(field_w)
                                     .hint_text(
                                         "rtmps://ingest.global-contribute.live-video.net:443/app",
                                     ),
@@ -652,10 +672,11 @@ impl eframe::App for NulKastApp {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.label("Stream Key:   ");
+                            let key_w = (ui.available_width() - 62.0).clamp(200.0, 420.0);
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.cfg.stream_key)
                                     .password(!self.show_stream_key)
-                                    .desired_width(340.0)
+                                    .desired_width(key_w)
                                     .hint_text("live_xxxxxxxxx_xxxxxxxxxxxxxxxx"),
                             );
                             if ui
@@ -669,8 +690,9 @@ impl eframe::App for NulKastApp {
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.label("Video Preset: ");
+                            let preset_w = (ui.available_width() - 8.0).clamp(240.0, 420.0);
                             egui::ComboBox::from_id_salt("video_preset")
-                                .width(340.0)
+                                .width(preset_w)
                                 .truncate()
                                 .selected_text(self.cfg.preset.label())
                                 .show_ui(ui, |ui| {

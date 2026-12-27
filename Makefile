@@ -49,7 +49,7 @@ install-win: build-win
 	@test -n "$(WIN_USER)" || (echo "Error: Could not detect Windows username. Run: make install-win WIN_USER=<YourWindowsUser>" && exit 1)
 	mkdir -p "$(WIN_INSTALL_DIR)"
 	cp dist/nulkast.exe "$(WIN_INSTALL_DIR)/nulkast.exe"
-	powershell.exe -NoProfile -NonInteractive -InputFormat None -Command '$$ws = New-Object -ComObject WScript.Shell; $$sc = $$ws.CreateShortcut("$$env:APPDATA\Microsoft\Windows\Start Menu\Programs\NulKast.lnk"); $$sc.TargetPath = "$$env:LOCALAPPDATA\Programs\NulKast\nulkast.exe"; $$sc.WorkingDirectory = "$$env:LOCALAPPDATA\Programs\NulKast"; $$sc.Description = "NulKast - Zero-Copy NVIDIA Game Streamer"; $$sc.Save()' < /dev/null
+	powershell.exe -NoProfile -NonInteractive -InputFormat None -Command '$$ws = New-Object -ComObject WScript.Shell; $$sc = $$ws.CreateShortcut("$$env:APPDATA\Microsoft\Windows\Start Menu\Programs\NulKast.lnk"); $$sc.TargetPath = "$$env:LOCALAPPDATA\Programs\NulKast\nulkast.exe"; $$sc.WorkingDirectory = "$$env:LOCALAPPDATA\Programs\NulKast"; $$sc.IconLocation = "$$env:LOCALAPPDATA\Programs\NulKast\nulkast.exe,0"; $$sc.Description = "NulKast - Zero-Copy NVIDIA Game Streamer"; $$sc.Save(); Start-Process -FilePath ie4uinit.exe -ArgumentList "-show" -NoNewWindow -ErrorAction SilentlyContinue' < /dev/null
 
 dist: release
 

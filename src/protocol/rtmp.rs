@@ -11,7 +11,7 @@ use rml_rtmp::sessions::{
 };
 use rml_rtmp::time::RtmpTimestamp;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,8 +70,35 @@ impl Transport {
     fn connect(ep: &RtmpEndpoint) -> Result<(Self, Option<SocketAddr>, f64, f64)> {
         let addr = format!("{}:{}", ep.host, ep.port);
         let t_tcp = Instant::now();
-        let tcp = TcpStream::connect(&addr)
-            .with_context(|| format!("Failed to connect TCP to {addr}"))?;
+        let addrs: Vec<SocketAddr> = addr
+            .to_socket_addrs()
+            .with_context(|| format!("Failed to resolve DNS for {addr}"))?
+            .collect();
+        if addrs.is_empty() {
+            bail!("DNS returned no addresses for {addr}");
+        }
+        let mut last_err = None;
+        let mut tcp_opt = None;
+        for sock_addr in addrs {
+            match TcpStream::connect_timeout(&sock_addr, Duration::from_secs(4)) {
+                Ok(s) => {
+                    tcp_opt = Some(s);
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                }
+            }
+        }
+        let tcp = match tcp_opt {
+            Some(s) => s,
+            None => {
+                let err = last_err
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "no reachable address".to_string());
+                bail!("Failed to connect TCP to {addr} within 4s: {err}");
+            }
+        };
         let tcp_ms = t_tcp.elapsed().as_secs_f64() * 1000.0;
         let peer_addr = tcp.peer_addr().ok();
         let _ = tcp.set_nodelay(true);
@@ -241,20 +268,20 @@ impl RtmpPublisher {
             .map_err(|e| anyhow!("RTMP ClientSession init error: {e:?}"))?;
 
         let mut publisher = Self { transport, session };
-        publisher.handle_results(initial_results)?;
+        publisher.handle_results(&initial_results)?;
 
         let conn_res = publisher
             .session
             .request_connection(endpoint.app.clone())
             .map_err(|e| anyhow!("RTMP connect request failed: {e:?}"))?;
-        publisher.handle_results(vec![conn_res])?;
+        publisher.handle_results(std::slice::from_ref(&conn_res))?;
 
         if !remaining_after_handshake.is_empty() {
             let res = publisher
                 .session
                 .handle_input(&remaining_after_handshake)
                 .map_err(|e| anyhow!("RTMP post-handshake input error: {e:?}"))?;
-            publisher.handle_results(res)?;
+            publisher.handle_results(&res)?;
         }
 
         // Drive state machine until PublishRequestAccepted
@@ -284,7 +311,7 @@ impl RtmpPublisher {
                                     PublishRequestType::Live,
                                 )
                                 .map_err(|e| anyhow!("RTMP publish request error: {e:?}"))?;
-                            publisher.handle_results(vec![pub_res])?;
+                            publisher.handle_results(std::slice::from_ref(&pub_res))?;
                         }
                         ClientSessionEvent::ConnectionRequestRejected { description } => {
                             bail!("RTMP connection rejected: {description}");
@@ -326,7 +353,7 @@ impl RtmpPublisher {
             .session
             .publish_metadata(&metadata)
             .map_err(|e| anyhow!("RTMP metadata error: {e:?}"))?;
-        publisher.handle_results(vec![meta_res])?;
+        publisher.handle_results(std::slice::from_ref(&meta_res))?;
 
         // Keep socket blocking with a 100ms read timeout so a started TLS record completes quickly
         publisher.transport.set_read_timeout(Some(Duration::from_millis(100)));
@@ -371,7 +398,7 @@ impl RtmpPublisher {
                         .session
                         .handle_input(&buf[..n])
                         .map_err(|e| anyhow!("RTMP server control error: {e:?}"))?;
-                    self.handle_results(results)?;
+                    self.handle_results(&results)?;
                     self.transport.flush()?;
                 }
             }
@@ -379,35 +406,43 @@ impl RtmpPublisher {
         Ok(())
     }
 
-    pub fn send_video(&mut self, flv_tag: Vec<u8>, timestamp_ms: u32, can_be_dropped: bool) -> Result<usize> {
+    pub fn send_video(&mut self, flv_tag: Bytes, timestamp_ms: u32, can_be_dropped: bool) -> Result<usize> {
         let res = self
             .session
             .publish_video_data(
-                Bytes::from(flv_tag),
+                flv_tag,
                 RtmpTimestamp::new(timestamp_ms),
                 can_be_dropped,
             )
             .map_err(|e| anyhow!("RTMP video send error: {e:?}"))?;
-        let n = self.handle_results(vec![res])?;
+        let n = self.handle_results(std::slice::from_ref(&res))?;
         self.transport.flush()?;
         Ok(n)
     }
 
-    pub fn send_audio(&mut self, flv_tag: Vec<u8>, timestamp_ms: u32) -> Result<usize> {
+    pub fn send_audio(&mut self, flv_tag: Bytes, timestamp_ms: u32) -> Result<usize> {
         let res = self
             .session
             .publish_audio_data(
-                Bytes::from(flv_tag),
+                flv_tag,
                 RtmpTimestamp::new(timestamp_ms),
                 false,
             )
             .map_err(|e| anyhow!("RTMP audio send error: {e:?}"))?;
-        let n = self.handle_results(vec![res])?;
+        let n = self.handle_results(std::slice::from_ref(&res))?;
         self.transport.flush()?;
         Ok(n)
     }
 
-    fn handle_results(&mut self, results: Vec<ClientSessionResult>) -> Result<usize> {
+    /// Send RTMP FCUnpublish / deleteStream cleanly before closing the socket.
+    pub fn disconnect_cleanly(&mut self) {
+        if let Ok(results) = self.session.stop_publishing() {
+            let _ = self.handle_results(&results);
+            let _ = self.transport.flush();
+        }
+    }
+
+    fn handle_results(&mut self, results: &[ClientSessionResult]) -> Result<usize> {
         let mut total_bytes = 0usize;
         for res in results {
             match res {
@@ -602,16 +637,17 @@ mod tests {
 
         pub_client.poll_server().expect("poll_server idle");
 
-        let v_seq = vec![0x17, 0x00, 0x00, 0x00, 0x00, 0x01, 0x64, 0x00, 0x2A, 0xFF, 0xE1];
-        let v_idr = vec![0x17, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x65, 0x88];
-        let a_seq = vec![0xAF, 0x00, 0x11, 0x90];
-        let a_raw = vec![0xAF, 0x01, 0xDE, 0xAD, 0xBE, 0xEF];
+        let v_seq = Bytes::from_static(&[0x17, 0x00, 0x00, 0x00, 0x00, 0x01, 0x64, 0x00, 0x2A, 0xFF, 0xE1]);
+        let v_idr = Bytes::from_static(&[0x17, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x65, 0x88]);
+        let a_seq = Bytes::from_static(&[0xAF, 0x00, 0x11, 0x90]);
+        let a_raw = Bytes::from_static(&[0xAF, 0x01, 0xDE, 0xAD, 0xBE, 0xEF]);
 
         pub_client.send_video(v_seq, 0, false).unwrap();
         pub_client.send_audio(a_seq, 0).unwrap();
         pub_client.send_video(v_idr, 16, false).unwrap();
         pub_client.send_audio(a_raw, 21).unwrap();
         pub_client.poll_server().expect("poll_server after send");
+        pub_client.disconnect_cleanly();
 
         let (got_publish, got_meta, video_pkts, audio_pkts) = server_thread.join().unwrap();
         assert!(got_publish, "server never received publish request");

@@ -16,6 +16,7 @@ mod abr;
 mod audio;
 mod config;
 mod diag;
+mod icon;
 mod pipeline;
 mod platform;
 mod protocol;
@@ -340,6 +341,12 @@ fn main() -> eframe::Result<()> {
         if let Some(dr) = cli.dry_run_override {
             cfg.dry_run_local_test = dr;
         }
+        if !cfg.dry_run_local_test && cfg.stream_key.trim().is_empty() {
+            tracing::error!(
+                "No Twitch Stream Key configured; set it in the UI or pass --dry-run"
+            );
+            std::process::exit(2);
+        }
         let sources = platform::enumerate_sources();
         let chosen = if let Some(ref needle) = cli.window_filter {
             platform::find_source_by_title_key(&sources, needle)
@@ -365,16 +372,47 @@ fn main() -> eframe::Result<()> {
             tracing::info!("No-UI continuous streaming mode using source: {}", src.label);
         }
 
+        static CONSOLE_STOP: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        #[cfg(windows)]
+        {
+            extern "system" {
+                fn SetConsoleCtrlHandler(
+                    handler: Option<unsafe extern "system" fn(u32) -> i32>,
+                    add: i32,
+                ) -> i32;
+            }
+            unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> i32 {
+                CONSOLE_STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+                1
+            }
+            unsafe {
+                let _ = SetConsoleCtrlHandler(Some(ctrl_handler), 1);
+            }
+        }
+
         let stats = std::sync::Arc::new(stats::StreamStats::new());
+        stats.sync_audio_controls(
+            cfg.game_volume,
+            cfg.game_muted,
+            cfg.mic_volume,
+            cfg.mic_muted,
+            cfg.mic_noise_gate_db,
+        );
         let mut pipeline =
             pipeline::StreamPipeline::start(cfg, src.target, src.label, stats.clone());
         if let Some(secs) = cli.headless_secs {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
-            while std::time::Instant::now() < deadline && !pipeline.is_stopped() {
+            while std::time::Instant::now() < deadline
+                && !pipeline.is_stopped()
+                && !CONSOLE_STOP.load(std::sync::atomic::Ordering::Relaxed)
+            {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
         } else {
-            while !pipeline.is_stopped() {
+            while !pipeline.is_stopped()
+                && !CONSOLE_STOP.load(std::sync::atomic::Ordering::Relaxed)
+            {
                 std::thread::sleep(std::time::Duration::from_millis(250));
             }
         }
@@ -401,8 +439,9 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("NulKast — Zero-Copy NVIDIA Game Streamer")
-            .with_inner_size([680.0, 720.0])
-            .with_min_inner_size([620.0, 560.0]),
+            .with_icon(icon::app_icon())
+            .with_inner_size([760.0, 790.0])
+            .with_min_inner_size([660.0, 600.0]),
         ..Default::default()
     };
 

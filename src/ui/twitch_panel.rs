@@ -360,9 +360,10 @@ impl NulKastApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label("Title:    ");
+                    let title_w = (ui.available_width() - 56.0).clamp(200.0, 520.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.twitch_title)
-                            .desired_width(410.0)
+                            .desired_width(title_w)
                             .char_limit(140)
                             .hint_text("Stream title..."),
                     );
@@ -376,9 +377,14 @@ impl NulKastApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label("Category: ");
+                    let cat_w = if self.twitch_game_name.is_empty() {
+                        (ui.available_width() - 72.0).clamp(180.0, 380.0)
+                    } else {
+                        245.0
+                    };
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.twitch_category_query)
-                            .desired_width(340.0)
+                            .desired_width(cat_w)
                             .hint_text("Search game or category..."),
                     );
                     let enter =
@@ -392,11 +398,15 @@ impl NulKastApp {
                         self.spawn_search_categories();
                     }
                     if !self.twitch_game_name.is_empty() {
-                        ui.label(
-                            RichText::new(format!("Active: {}", self.twitch_game_name))
-                                .size(11.0)
-                                .color(Color32::from_rgb(165, 172, 188)),
-                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Active: {}", self.twitch_game_name))
+                                    .size(11.0)
+                                    .color(Color32::from_rgb(165, 172, 188)),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(format!("Active Twitch category: {}", self.twitch_game_name));
                     }
                 });
 
@@ -418,9 +428,10 @@ impl NulKastApp {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label("Tags:     ");
+                    let tags_w = (ui.available_width() - 104.0).clamp(180.0, 440.0);
                     ui.add(
                         egui::TextEdit::singleline(&mut self.twitch_tags_input)
-                            .desired_width(340.0)
+                            .desired_width(tags_w)
                             .hint_text("gaming, scifi, english"),
                     );
                     ui.label("Lang:");

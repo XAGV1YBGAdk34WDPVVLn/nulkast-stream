@@ -123,6 +123,13 @@ impl StreamStats {
         self.encoder_name.read().clone()
     }
 
+    /// Borrow status and encoder strings without cloning intermediate `String`s on every UI repaint.
+    pub fn with_status_and_encoder<R>(&self, f: impl FnOnce(&str, &str) -> R) -> R {
+        let status = self.status_message.read();
+        let encoder = self.encoder_name.read();
+        f(&status, &encoder)
+    }
+
     pub fn uptime_secs(&self) -> u64 {
         self.started_at
             .read()
