@@ -2,26 +2,56 @@
 
 A lean, zero-bloat, zero-copy native Windows game streamer for **Twitch (RTMPS)** and custom RTMP(S) servers — compiled to a **single ~5.7 MB standalone `.exe`** with zero external DLLs, zero Electron/Chromium, and **zero CUDA context** so 3D games and local LLMs keep 100% of your GPU's CUDA/Tensor Cores and VRAM.
 
-> **Typical 1080p60 live footprint:** ~178 MB RAM, ~0.8–1.2% CPU, 0 dropped frames on NVIDIA NVENC D3D11.
+> **Typical 1080p60 live footprint:** ~180 MB RAM (~0.5% CPU on 24-thread laptop), 0 dropped frames on NVIDIA NVENC D3D11. Add `--no-ui` to skip the GUI OpenGL driver completely for even lower RAM in headless/background streaming.
 
 ---
 
 ## Highlights
 
-- **Zero-Copy GPU Video Pipeline:** `Windows.Graphics.Capture (WGC)` → `Direct3D 11 VideoProcessorBlt` (GPU scaling + Full-Range sRGB → BT.709 NV12) → **Native NVIDIA NVENC D3D11** (`nvEncodeAPI64.dll` loaded dynamically: Preset P5 HQ, Spatial AQ, 2-Pass Quarter-Res CBR, CABAC, 0 B-frames, 0 lookahead, 0 CUDA context). Automatically falls back to Windows Media Foundation H.264 MFT on AMD/Intel GPUs.
-- **Tearing-Free Adaptive Bitrate (AIMD):** Dynamically adjusts encoder bitrate on Wi-Fi/ISP congestion via `nvEncReconfigureEncoder` and protects against corrupted P-frame smearing with an H.264 `drop_until_keyframe` gate and 3-frame WGC hold.
-- **Animated Standby ("Vibing") & Auto-Reattach:** Watch for any game window title before the game is running — NulKast streams an animated standby screen, auto-attaches within 500 ms when the window appears, and seamlessly falls back to standby if the game closes or restarts.
+- **Zero-Copy Multi-Vendor GPU Pipeline:** `Windows.Graphics.Capture (WGC)` (with `MinUpdateInterval` FPS cap so 144/240 Hz monitors don't waste VRAM bandwidth) → `Direct3D 11 VideoProcessorBlt` (GPU scaling + Full-Range sRGB → BT.709 NV12) →
+  - **NVIDIA RTX 2000 / 3000 / 4000 / 5000:** Native zero-copy **NVENC D3D11** (`nvEncodeAPI64.dll`, dynamic SDK `11.0`–`12.1` ABI negotiation, Preset P5 HQ with automatic `P5 → P4` overload guard for older single-engine GPUs, Spatial AQ=8, 2-Pass Quarter-Res CBR, CABAC, 0 B-frames, 0 lookahead, **0 CUDA context**).
+  - **AMD Radeon RX 6000 / 7000 / 9000:** Native zero-copy **AMD AMF D3D11** (`amfrt64.dll`, Quality preset, VBAQ, High-Motion Quality Boost, CABAC, 0 B-frames, hardware QP telemetry, **0 OpenCL context**), plus `AmdPowerXpressRequestHighPerformance` and VRAM-aware discrete GPU selection.
+  - **Intel Arc / Universal Fallback:** Zero-churn **Windows Media Foundation Hardware H.264 MFT** (reusable COM buffers + blocking async events).
+- **Ultra-Low CPU & Allocation Footprint:** Windows 10/11 high-resolution kernel waitable timers (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`) with Windows 11 EcoQoS timer-throttling protection, event-driven WASAPI (`AUDCLNT_STREAMFLAGS_EVENTCALLBACK`) feeding a pre-allocated ring buffer (0 audio heap allocations/sec), and zero-copy locked bitstream → FLV muxing.
+- **Tearing-Free Adaptive Bitrate (AIMD):** Dynamically adjusts encoder bitrate on Wi-Fi/ISP congestion via `nvEncReconfigureEncoder` / AMF `SetProperty` / MFT `ICodecAPI` and prevents P-frame smearing with an H.264 `drop_until_keyframe` gate and 3-frame WGC hold.
+- **Animated Standby ("Vibing") & Auto-Reattach:** Watch for any game window title before the game is running — NulKast streams an animated standby screen (releasing pixel buffers while attached), auto-attaches within 500 ms when the window appears, and seamlessly falls back to standby if the game closes or restarts.
 - **Native WASAPI + AAC-LC Audio:** Desktop loopback + Microphone mixer with live-adjustable volume, mute, noise gate, and soft-clip limiter → 48 kHz stereo 160 kbps Windows Media Foundation AAC-LC.
 - **Built-In Twitch Integration:** One-click **Sign in with Twitch** (OAuth Device Code flow — no backend server needed) to sync your Stream Key and update Stream Title, Category, Tags, Language, Viewer Count, and VOD Stream Markers while live.
-- **Self-Contained Diagnostics:** `--diag` pre-flight CLI, header **Copy Diag** / **Open Log** buttons, 8 MB rotating log with named worker threads, and 30-second `Video` (including hardware NVENC QP), `Net`, `Audio`, and `Sys` heartbeats — with all secrets strictly redacted.
+- **Self-Contained Diagnostics:** `--diag` pre-flight CLI, header **Copy Diag** / **Open Log** buttons, 8 MB rotating log with named worker threads, and 30-second `Video` (including hardware QP), `Net`, `Audio`, and `Sys` heartbeats — with all secrets strictly redacted.
 
 ---
 
 ## Requirements
 
 - **OS:** Windows 10 (version 1903+) or Windows 11 (`x86_64`)
-- **GPU:** Direct3D 11 GPU — NVIDIA GTX/RTX (driver providing `nvEncodeAPI64.dll`) recommended for native zero-copy NVENC; AMD/Intel GPUs automatically use Windows Media Foundation H.264 MFT.
+- **GPU:** Direct3D 11 GPU:
+  - **NVIDIA:** RTX 2000 / 3000 / 4000 / 5000 (driver with NVENC API `11.0+` / `nvEncodeAPI64.dll`)
+  - **AMD:** Radeon RX 6000 / 7000 / 9000 (Adrenalin driver with `amfrt64.dll`)
+  - **Intel / Other:** Any Direct3D 11 GPU via Windows Media Foundation H.264 MFT fallback
 - **Runtime dependencies:** None (single self-contained `.exe`).
+
+---
+
+## Hardware Support & Testing Status
+
+To be completely transparent about what has been verified on physical silicon versus emulation:
+
+| Hardware / Encoder Path | Verification Method | Status |
+| --- | --- | --- |
+| **NVIDIA GeForce RTX 5080 Laptop GPU (`NVENC 12.1` D3D11)** | **Physical hardware — live Twitch RTMPS streaming** (1080p60 6000 kbps, ~0.5% CPU, ~180 MB RAM, 0 dropped frames) | Live-tested on physical GPU |
+| **Intel Integrated Graphics (`0x8086`) + Media Foundation MFT** | **Physical silicon — local `--dry-run --headless` test** on the same hybrid laptop (`NULKAST_ADAPTER=intel NULKAST_ENCODER=mft`) | Local dry-run tested on physical GPU |
+| **NVIDIA RTX 2000 / 3000 / 4000 Legacy Drivers (`NVENC 11.0–12.0`)** | **Real-driver ABI emulation** (`NULKAST_MAX_NVENC_API=11.0` against NVIDIA's real `nvEncodeAPI64.dll` on Windows: 60.1 FPS, 0 dropped) + **in-process C-ABI mock NVENC driver** in `cargo test` validating strict `11.0`–`12.1` struct headers, ABR reconfigure, and `P5 → P4` overload guard | Emulated (real driver ABI + C-ABI mock; physical RTX 3000 test pending) |
+| **AMD Radeon RX 6000 / 7000 / 9000 (`amfrt64.dll` AMF D3D11)** | **In-process Win64 C-ABI vtable mock `amfrt64` driver emulator** + **multi-GPU DXGI topology matrix** in `cargo test` (verifying `InitDX11`, `AMFVideoEncoderVCE_AVC`, Quality + VBAQ + High-Motion Boost, `ExtraData` SPS/PPS, ABR, and hardware QP) | **Emulated only — not yet tested on physical AMD hardware** |
+
+> Only the **NVIDIA GPU in the development laptop** has been tested end-to-end on live Twitch streams so far. Community feedback and `--diag` / `nulkast.log` reports from physical RTX 3000/4000 and AMD Radeon RX 6000/7000 systems are welcome!
+
+### Optional Hardware / Testing Overrides
+
+Environment variables can force a specific GPU adapter, encoder backend, or NVENC ABI version for troubleshooting or testing:
+
+- `NULKAST_ADAPTER=nvidia|amd|intel|<dxgi_index>` — Override automatic discrete-GPU selection.
+- `NULKAST_ENCODER=nvenc|amf|mft` — Force a specific H.264 encoder backend.
+- `NULKAST_MAX_NVENC_API=11.0|11.1|12.0|12.1` — Cap negotiated NVENC SDK struct version (useful for testing legacy driver ABI paths).
 
 ---
 
@@ -54,6 +84,7 @@ A lean, zero-bloat, zero-copy native Windows game streamer for **Twitch (RTMPS)*
 | `--auto-start` | Start streaming immediately on launch. |
 | `--live` / `--dry-run` | Override the saved Dry Run setting for this launch. |
 | `--headless <seconds>` | Run without opening the UI for `<seconds>` seconds, log summary telemetry, and exit. |
+| `--no-ui` | Stream continuously without opening the GUI window (skips OpenGL driver initialization for lowest possible RAM footprint). |
 | `--update-channel` | Update your signed-in Twitch channel metadata via Helix API and exit. Combine with `--title`, `--category`, `--tags` (comma-separated), and `--lang` (e.g. `en`). |
 
 ### PowerShell Examples
@@ -84,7 +115,7 @@ Zero Rust or MinGW toolchains required on your host machine; everything compiles
 git clone https://github.com/XAGV1YBGAdk34WDPVVLn/nulkast-stream.git
 cd nulkast-stream
 
-# Run all 28 unit tests inside Docker
+# Run all 34 unit tests & C-ABI GPU driver emulation tests inside Docker
 make test
 
 # Cross-compile standalone Windows binary -> dist/nulkast.exe
@@ -136,19 +167,24 @@ src/
 ├── stats.rs                   # Lock-free atomic telemetry shared between pipeline & UI
 ├── diag.rs                    # Win32 process CPU/RAM/handle sampler & redacted report builder
 ├── twitch.rs                  # Twitch OAuth Device Code Grant + Helix API client
-├── audio/mixer.rs             # PCM decoding, 48 kHz resampling, gain/mute/noise-gate/soft-clip
+├── audio/mixer.rs             # PCM decoding, 48 kHz resampling, zero-alloc AudioRingBuffer, mixer
 ├── protocol/
-│   ├── flv.rs                 # Single-pass Annex-B -> FLV AVC / AAC muxer
+│   ├── flv.rs                 # Zero-alloc single-pass Annex-B -> FLV AVC / AAC muxer
 │   └── rtmp.rs                # Pure-Rust RTMP / RTMPS (Schannel TLS) publisher
-├── platform/windows/
-│   ├── capture_wgc.rs         # Zero-copy WGC + D3D11 VideoProcessor (BGRA8 -> BT.709 NV12)
-│   ├── encoder.rs             # Unified encoder selector (NVENC D3D11 -> Media Foundation MFT)
-│   ├── encoder_nvenc.rs       # Native zero-copy NVIDIA NVENC D3D11 backend (0 CUDA)
-│   ├── nvenc_ffi.rs           # Standalone MIT NVENC 12.1 ABI definitions
-│   ├── encoder_h264.rs        # Media Foundation H.264 MFT fallback
-│   ├── audio_wasapi.rs        # WASAPI Desktop Loopback + Microphone capture
-│   ├── encoder_aac.rs         # Media Foundation AAC-LC 160 kbps encoder
-│   └── sources.rs             # Win32 window & monitor enumeration
+├── platform/
+│   ├── mod.rs                 # Multi-GPU discrete adapter ranking, Win11 power-throttling guard
+│   ├── nvenc_abi.rs           # NVENC SDK 11.0-12.1 negotiation, overload guard & mock driver emulator
+│   ├── nvenc_ffi.rs           # Standalone MIT NVENC C-ABI definitions
+│   ├── amf_ffi.rs             # Standalone MIT AMD AMF Win64 C-ABI bindings & mock RX 6000 emulator
+│   └── windows/
+│       ├── capture_wgc.rs     # Zero-copy WGC (MinUpdateInterval) + D3D11 VideoProcessor NV12
+│       ├── encoder.rs         # Unified encoder selector (NVENC D3D11 / AMF D3D11 / MFT)
+│       ├── encoder_nvenc.rs   # Native zero-copy NVIDIA NVENC D3D11 backend (0 CUDA)
+│       ├── encoder_amf.rs     # Native zero-copy AMD AMF D3D11 backend (0 OpenCL, VBAQ)
+│       ├── encoder_h264.rs    # Zero-churn Media Foundation H.264 MFT fallback
+│       ├── audio_wasapi.rs    # Event-driven WASAPI Desktop Loopback + Microphone capture
+│       ├── encoder_aac.rs     # Media Foundation AAC-LC 160 kbps encoder
+│       └── sources.rs         # Win32 window & monitor enumeration
 └── ui/
     ├── mod.rs                 # Native egui desktop UI + adaptive repaint throttling
     └── twitch_panel.rs        # Twitch sign-in & live channel management card

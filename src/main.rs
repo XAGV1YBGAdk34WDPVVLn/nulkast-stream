@@ -6,6 +6,12 @@
 #[allow(non_upper_case_globals)]
 pub static NvOptimusEnablement: u32 = 1;
 
+/// Hint AMD PowerXpress / Enduro hybrid laptops to route this process to the discrete Radeon GPU.
+#[cfg(windows)]
+#[no_mangle]
+#[allow(non_upper_case_globals)]
+pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
+
 mod abr;
 mod audio;
 mod config;
@@ -81,6 +87,7 @@ fn init_logging() -> std::path::PathBuf {
 #[derive(Default, Debug)]
 struct CliArgs {
     diag: bool,
+    no_ui: bool,
     list_sources: bool,
     window_filter: Option<String>,
     dry_run_override: Option<bool>,
@@ -99,6 +106,7 @@ fn parse_cli() -> CliArgs {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--diag" => cli.diag = true,
+            "--no-ui" => cli.no_ui = true,
             "--list-sources" => cli.list_sources = true,
             "--dry-run" => cli.dry_run_override = Some(true),
             "--live" => cli.dry_run_override = Some(false),
@@ -221,6 +229,7 @@ fn main() -> eframe::Result<()> {
         env!("CARGO_PKG_VERSION"),
         log_path.display()
     );
+    platform::disable_power_throttling();
 
     if cli.diag {
         run_diag_cli();
@@ -326,7 +335,7 @@ fn main() -> eframe::Result<()> {
         return Ok(());
     }
 
-    if let Some(secs) = cli.headless_secs {
+    if cli.no_ui || cli.headless_secs.is_some() {
         let mut cfg = config::AppConfig::load();
         if let Some(dr) = cli.dry_run_override {
             cfg.dry_run_local_test = dr;
@@ -350,14 +359,24 @@ fn main() -> eframe::Result<()> {
             tracing::error!("No matching capture source found (filter={:?})", cli.window_filter);
             std::process::exit(2);
         };
-        tracing::info!("Headless run ({secs}s) using source: {}", src.label);
+        if let Some(secs) = cli.headless_secs {
+            tracing::info!("Headless run ({secs}s) using source: {}", src.label);
+        } else {
+            tracing::info!("No-UI continuous streaming mode using source: {}", src.label);
+        }
 
         let stats = std::sync::Arc::new(stats::StreamStats::new());
         let mut pipeline =
             pipeline::StreamPipeline::start(cfg, src.target, src.label, stats.clone());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
-        while std::time::Instant::now() < deadline && !pipeline.is_stopped() {
-            std::thread::sleep(std::time::Duration::from_millis(100));
+        if let Some(secs) = cli.headless_secs {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+            while std::time::Instant::now() < deadline && !pipeline.is_stopped() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        } else {
+            while !pipeline.is_stopped() {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
         }
         pipeline.request_stop();
         let stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);

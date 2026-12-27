@@ -1,8 +1,108 @@
 //! Pure-Rust zero-bloat 48 kHz stereo audio mixer with resampling,
-//! RMS microphone noise gate, peak dBFS metering, and soft-clip limiting.
+//! zero-allocation ring buffer, RMS microphone noise gate, peak dBFS metering,
+//! and soft-clip limiting.
+
+use parking_lot::Mutex;
 
 pub const TARGET_SAMPLE_RATE: u32 = 48_000;
 pub const AAC_FRAME_SAMPLES: usize = 1024; // 1024 stereo samples = 21.333 ms @ 48 kHz
+
+const RING_CAPACITY: usize = 16_384;
+
+struct RingInner {
+    buf: Box<[f32; RING_CAPACITY]>,
+    read_pos: usize,
+    write_pos: usize,
+    len: usize,
+    overruns: u64,
+}
+
+/// Pre-allocated fixed-capacity PCM ring buffer bridging WASAPI capture threads
+/// and the audio mixer thread with 0 steady-state heap allocations per second.
+pub struct AudioRingBuffer {
+    max_queued: usize,
+    inner: Mutex<RingInner>,
+}
+
+#[allow(dead_code)]
+impl AudioRingBuffer {
+    pub fn new(max_queued_samples: usize) -> Self {
+        Self {
+            max_queued: max_queued_samples.clamp(1024, RING_CAPACITY),
+            inner: Mutex::new(RingInner {
+                buf: Box::new([0.0f32; RING_CAPACITY]),
+                read_pos: 0,
+                write_pos: 0,
+                len: 0,
+                overruns: 0,
+            }),
+        }
+    }
+
+    /// Push interleaved 48 kHz stereo samples without allocating.
+    /// If queued latency exceeds `max_queued`, drops oldest samples cleanly.
+    pub fn push_slice(&self, samples: &[f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        let mut g = self.inner.lock();
+        let src = if samples.len() > self.max_queued {
+            g.overruns += 1;
+            &samples[samples.len() - self.max_queued..]
+        } else {
+            samples
+        };
+        let total = g.len + src.len();
+        if total > self.max_queued {
+            let excess = total - self.max_queued;
+            g.read_pos = (g.read_pos + excess) % RING_CAPACITY;
+            g.len = g.len.saturating_sub(excess);
+            g.overruns += 1;
+        }
+        let first = (RING_CAPACITY - g.write_pos).min(src.len());
+        let wp = g.write_pos;
+        g.buf[wp..wp + first].copy_from_slice(&src[..first]);
+        let rem = src.len() - first;
+        if rem > 0 {
+            g.buf[..rem].copy_from_slice(&src[first..]);
+        }
+        g.write_pos = (wp + src.len()) % RING_CAPACITY;
+        g.len += src.len();
+    }
+
+    /// Pop up to `dst.len()` samples into `dst`, zero-filling any shortfall.
+    /// Returns the number of real samples popped (shorter than `dst.len()` indicates underrun).
+    pub fn pop_into(&self, dst: &mut [f32]) -> usize {
+        let mut g = self.inner.lock();
+        let avail = g.len.min(dst.len());
+        if avail > 0 {
+            let rp = g.read_pos;
+            let first = (RING_CAPACITY - rp).min(avail);
+            dst[..first].copy_from_slice(&g.buf[rp..rp + first]);
+            let rem = avail - first;
+            if rem > 0 {
+                dst[first..avail].copy_from_slice(&g.buf[..rem]);
+            }
+            g.read_pos = (rp + avail) % RING_CAPACITY;
+            g.len -= avail;
+        }
+        if avail < dst.len() {
+            dst[avail..].fill(0.0);
+        }
+        avail
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().len
+    }
+
+    pub fn take_overruns(&self) -> u64 {
+        let mut g = self.inner.lock();
+        let v = g.overruns;
+        g.overruns = 0;
+        v
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PcmSampleFormat {
@@ -275,5 +375,32 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!((out[0] - 0.5).abs() < 1e-6);
         assert!((out[1] + 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn audio_ring_buffer_wraps_trims_overruns_and_pads_underruns() {
+        let ring = AudioRingBuffer::new(2048);
+        let chunk: Vec<f32> = (0..1500).map(|i| i as f32).collect();
+        ring.push_slice(&chunk);
+        assert_eq!(ring.len(), 1500);
+        assert_eq!(ring.take_overruns(), 0);
+
+        // Push another 1000 -> exceeds 2048 cap, trims oldest 452 samples
+        let chunk2: Vec<f32> = (1500..2500).map(|i| i as f32).collect();
+        ring.push_slice(&chunk2);
+        assert_eq!(ring.len(), 2048);
+        assert_eq!(ring.take_overruns(), 1);
+
+        let mut out = vec![-1.0f32; 2048];
+        let popped = ring.pop_into(&mut out);
+        assert_eq!(popped, 2048);
+        assert_eq!(out[0], 452.0);
+        assert_eq!(out[2047], 2499.0);
+
+        // Underrun pads remaining tail with 0.0
+        ring.push_slice(&[0.25, 0.5, 0.75]);
+        let mut short = vec![9.0f32; 6];
+        assert_eq!(ring.pop_into(&mut short), 3);
+        assert_eq!(short, vec![0.25, 0.5, 0.75, 0.0, 0.0, 0.0]);
     }
 }

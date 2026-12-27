@@ -27,7 +27,7 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
     ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
     D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_RESOURCE_MISC_SHARED, D3D11_SDK_VERSION,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
     D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     D3D11_VIDEO_COLOR, D3D11_VIDEO_COLOR_0, D3D11_VIDEO_COLOR_RGBA,
     D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_COLOR_SPACE,
@@ -50,9 +50,8 @@ use windows::Win32::System::WinRT::Direct3D11::{
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, IsWindowVisible};
 
-/// Ring buffer size so async NVENC can keep 1-3 frames in flight without
-/// `VideoProcessorBlt` overwriting an NV12 texture mid-encode.
-const NV12_RING_LEN: usize = 4;
+/// Double-buffered NV12 ring (saves ~6.2 MB VRAM vs 4 slots since NVENC/AMF encode is synchronous).
+const NV12_RING_LEN: usize = 2;
 
 pub struct WgcGpuCapture {
     pub d3d_device: ID3D11Device,
@@ -78,6 +77,7 @@ pub struct WgcGpuCapture {
     fps: u32,
     closed: Arc<AtomicBool>,
     attached_hwnd: Option<isize>,
+    detach_done_rx: Option<crossbeam_channel::Receiver<()>>,
     last_frame_at: Instant,
     has_frame: bool,
 }
@@ -103,7 +103,7 @@ impl WgcGpuCapture {
         let winrt_device: IDirect3DDevice = inspectable.cast()?;
 
         let (item_opt, frame_pool_opt, session_opt, closed, attached_hwnd, src_w, src_h, last_src_size) =
-            open_capture_target(&winrt_device, target)?;
+            open_capture_target(&winrt_device, target, fps)?;
 
         let standby_desc = D3D11_TEXTURE2D_DESC {
             Width: crate::standby::STANDBY_WIDTH,
@@ -160,23 +160,16 @@ impl WgcGpuCapture {
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32,
             CPUAccessFlags: 0,
-            MiscFlags: D3D11_RESOURCE_MISC_SHARED.0 as u32,
+            MiscFlags: 0,
         };
         let mut nv12_textures = Vec::with_capacity(NV12_RING_LEN);
         let mut nv12_output_views = Vec::with_capacity(NV12_RING_LEN);
         for _ in 0..NV12_RING_LEN {
             let mut nv12_tex_opt: Option<ID3D11Texture2D> = None;
-            let create_res =
-                unsafe { d3d_device.CreateTexture2D(&nv12_desc, None, Some(&mut nv12_tex_opt)) };
-            if create_res.is_err() {
-                tracing::warn!("CreateTexture2D with SHARED flag failed; retrying without SHARED");
-                let mut fallback_desc = nv12_desc;
-                fallback_desc.MiscFlags = 0;
-                unsafe {
-                    d3d_device
-                        .CreateTexture2D(&fallback_desc, None, Some(&mut nv12_tex_opt))
-                        .context("Failed to create NV12 output GPU texture")?;
-                }
+            unsafe {
+                d3d_device
+                    .CreateTexture2D(&nv12_desc, None, Some(&mut nv12_tex_opt))
+                    .context("Failed to create NV12 output GPU texture")?;
             }
             let tex = nv12_tex_opt.ok_or_else(|| anyhow!("NV12 texture was null"))?;
             let ov = create_output_view(&video_device, &tex, &video_enum)?;
@@ -207,6 +200,7 @@ impl WgcGpuCapture {
             fps: fps.max(1),
             closed,
             attached_hwnd,
+            detach_done_rx: None,
             last_frame_at: Instant::now(),
             has_frame: false,
         })
@@ -252,9 +246,17 @@ impl WgcGpuCapture {
         self.attached_hwnd = None;
         self.closed.store(false, Ordering::Relaxed);
         if session.is_some() || pool.is_some() || item.is_some() || prev_frame.is_some() {
+            let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
+            self.detach_done_rx = Some(done_rx);
             let _ = std::thread::Builder::new()
                 .name("nk-wgc-detach".to_string())
                 .spawn(move || {
+                    use windows::Win32::System::WinRT::{
+                        RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED,
+                    };
+                    unsafe {
+                        let _ = RoInitialize(RO_INIT_MULTITHREADED);
+                    }
                     if let Some(f) = prev_frame {
                         let _ = f.Close();
                     }
@@ -268,6 +270,10 @@ impl WgcGpuCapture {
                         let _ = p.Close();
                     }
                     drop(item);
+                    unsafe {
+                        RoUninitialize();
+                    }
+                    let _ = done_tx.send(());
                 });
         }
     }
@@ -411,7 +417,7 @@ impl WgcGpuCapture {
             return Ok(());
         }
         let (item_opt, frame_pool_opt, session_opt, closed, attached_hwnd, src_w, src_h, _) =
-            open_capture_target(&self.winrt_device, target)?;
+            open_capture_target(&self.winrt_device, target, self.fps)?;
         let _ = self.ensure_video_processor(src_w, src_h);
         self._item = item_opt;
         self.frame_pool = frame_pool_opt;
@@ -477,6 +483,9 @@ impl WgcGpuCapture {
 impl Drop for WgcGpuCapture {
     fn drop(&mut self) {
         self.detach();
+        if let Some(rx) = self.detach_done_rx.take() {
+            let _ = rx.recv_timeout(std::time::Duration::from_millis(500));
+        }
     }
 }
 
@@ -484,6 +493,7 @@ impl Drop for WgcGpuCapture {
 fn open_capture_target(
     winrt_device: &IDirect3DDevice,
     target: &CaptureTarget,
+    fps: u32,
 ) -> Result<(
     Option<GraphicsCaptureItem>,
     Option<Direct3D11CaptureFramePool>,
@@ -550,6 +560,11 @@ fn open_capture_target(
 
     let session = frame_pool.CreateCaptureSession(&item)?;
     let _ = session.SetIsBorderRequired(false);
+    // Cap DWM capture rate to target stream FPS so 144/240 Hz monitors don't waste 2-4x VRAM bandwidth
+    let min_interval = windows::Foundation::TimeSpan {
+        Duration: 10_000_000 / (fps.max(1) as i64),
+    };
+    let _ = session.SetMinUpdateInterval(min_interval);
     session.StartCapture()?;
 
     Ok((
@@ -569,8 +584,9 @@ fn utf16_cstr_to_string(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end]).trim().to_string()
 }
 
-/// Explicitly select the discrete NVIDIA GPU on Optimus / multi-GPU systems so
-/// D3D11 capture textures live on the same adapter LUID as the NVIDIA H.264 MFT.
+/// Select the best discrete hardware GPU (NVIDIA RTX, AMD Radeon RX, Intel Arc)
+/// via `select_preferred_adapter` so D3D11 capture textures share the same adapter
+/// LUID as NVENC / AMF / MFT with zero cross-PCIe copies.
 fn create_preferred_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     let feature_levels = [D3D_FEATURE_LEVEL_11_0];
     let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
@@ -578,53 +594,71 @@ fn create_preferred_d3d11_device() -> Result<(ID3D11Device, ID3D11DeviceContext)
     let mut chosen: Option<(ID3D11Device, ID3D11DeviceContext)> = None;
 
     if let Ok(factory) = unsafe { CreateDXGIFactory1::<IDXGIFactory1>() } {
-        let mut nvidia_adapter: Option<IDXGIAdapter> = None;
+        let mut candidates: Vec<crate::platform::AdapterCandidate> = Vec::new();
+        let mut adapters: Vec<(u32, IDXGIAdapter)> = Vec::new();
         let mut i = 0u32;
         while let Ok(adapter) = unsafe { factory.EnumAdapters1(i) } {
             if let Ok(desc) = unsafe { adapter.GetDesc1() } {
                 let name = utf16_cstr_to_string(&desc.Description);
+                let vram_bytes = desc.DedicatedVideoMemory as u64;
+                let is_sw = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
                 tracing::info!(
-                    "DXGI adapter[{i}]: {name} (vendor=0x{:04x}, luid={:08x}:{:08x}, flags={})",
+                    "DXGI adapter[{i}]: {name} (vendor=0x{:04x}, vram={}MB, luid={:08x}:{:08x}, flags={})",
                     desc.VendorId,
+                    vram_bytes / (1024 * 1024),
                     desc.AdapterLuid.HighPart,
                     desc.AdapterLuid.LowPart,
                     desc.Flags
                 );
-                let is_sw = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
-                if !is_sw && desc.VendorId == 0x10DE && nvidia_adapter.is_none() {
-                    if let Ok(base) = adapter.cast::<IDXGIAdapter>() {
-                        nvidia_adapter = Some(base);
-                    }
+                if let Ok(base) = adapter.cast::<IDXGIAdapter>() {
+                    candidates.push(crate::platform::AdapterCandidate {
+                        index: i,
+                        name,
+                        vendor_id: desc.VendorId,
+                        dedicated_vram_bytes: vram_bytes,
+                        is_software: is_sw,
+                    });
+                    adapters.push((i, base));
                 }
             }
             i += 1;
         }
 
-        if let Some(nv_adapter) = nvidia_adapter {
-            let mut dev_opt: Option<ID3D11Device> = None;
-            let mut ctx_opt: Option<ID3D11DeviceContext> = None;
-            let res = unsafe {
-                D3D11CreateDevice(
-                    &nv_adapter,
-                    D3D_DRIVER_TYPE_UNKNOWN,
-                    None,
-                    flags,
-                    Some(&feature_levels),
-                    D3D11_SDK_VERSION,
-                    Some(&mut dev_opt),
-                    None,
-                    Some(&mut ctx_opt),
-                )
-            };
-            match (res, dev_opt, ctx_opt) {
-                (Ok(()), Some(dev), Some(ctx)) => {
-                    chosen = Some((dev, ctx));
-                }
-                (Err(e), _, _) => {
-                    tracing::warn!("Failed creating D3D11 device on NVIDIA adapter: {e}; falling back to default");
-                }
-                _ => {
-                    tracing::warn!("D3D11CreateDevice on NVIDIA adapter returned null; falling back to default");
+        let adapter_override = std::env::var("NULKAST_ADAPTER").ok();
+        if let Some(best_idx) =
+            crate::platform::select_preferred_adapter(&candidates, adapter_override.as_deref())
+        {
+            if let Some((_, best_adapter)) = adapters.into_iter().find(|(idx, _)| *idx == best_idx)
+            {
+                let mut dev_opt: Option<ID3D11Device> = None;
+                let mut ctx_opt: Option<ID3D11DeviceContext> = None;
+                let res = unsafe {
+                    D3D11CreateDevice(
+                        &best_adapter,
+                        D3D_DRIVER_TYPE_UNKNOWN,
+                        None,
+                        flags,
+                        Some(&feature_levels),
+                        D3D11_SDK_VERSION,
+                        Some(&mut dev_opt),
+                        None,
+                        Some(&mut ctx_opt),
+                    )
+                };
+                match (res, dev_opt, ctx_opt) {
+                    (Ok(()), Some(dev), Some(ctx)) => {
+                        chosen = Some((dev, ctx));
+                    }
+                    (Err(e), _, _) => {
+                        tracing::warn!(
+                            "Failed creating D3D11 device on adapter[{best_idx}]: {e}; falling back to default"
+                        );
+                    }
+                    _ => {
+                        tracing::warn!(
+                            "D3D11CreateDevice on adapter[{best_idx}] returned null; falling back to default"
+                        );
+                    }
                 }
             }
         }

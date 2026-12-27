@@ -5,10 +5,14 @@
 //! minimal VRAM (~30–40 MB), and dedicated fixed-function NVENC ASIC execution
 //! so 3D games and local LLMs keep 100% of the GPU's CUDA/Tensor Cores.
 
-use super::nvenc_ffi::*;
+use crate::platform::nvenc_abi::{
+    parse_api_override, EncoderOverloadGuard, NvencVersionProfile,
+};
+use crate::platform::nvenc_ffi::*;
 use crate::protocol::flv;
 use anyhow::{anyhow, bail, Context, Result};
 use std::ffi::c_void;
+use std::time::Instant;
 use windows::core::{s, w, Interface};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
@@ -22,12 +26,13 @@ const NVENC_OK: NVENCSTATUS = _NVENCSTATUS::NV_ENC_SUCCESS;
 pub struct NvencD3d11Encoder {
     dll: HMODULE,
     api: NV_ENCODE_API_FUNCTION_LIST,
+    profile: NvencVersionProfile,
     session: *mut c_void,
     bitstream_buf: *mut c_void,
     registered: Vec<(usize, *mut c_void)>,
     init_params: NV_ENC_INITIALIZE_PARAMS,
     encode_config: NV_ENC_CONFIG,
-    scratch: Vec<u8>,
+    overload_guard: EncoderOverloadGuard,
     width: u32,
     height: u32,
     frame_duration_ms: u64,
@@ -65,15 +70,19 @@ impl NvencD3d11Encoder {
             }
             let max_major = max_ver >> 4;
             let max_minor = max_ver & 0xF;
+            let env_cap = std::env::var("NULKAST_MAX_NVENC_API")
+                .ok()
+                .and_then(|v| parse_api_override(&v));
+            let profile = NvencVersionProfile::negotiate(max_ver, env_cap)?;
             tracing::info!(
                 "NVIDIA NVENC driver max supported API version: {max_major}.{max_minor} (using {}.{})",
-                NVENCAPI_MAJOR_VERSION,
-                NVENCAPI_MINOR_VERSION
+                profile.major,
+                profile.minor
             );
 
             let mut api: NV_ENCODE_API_FUNCTION_LIST =
                 unsafe { std::mem::MaybeUninit::zeroed().assume_init() };
-            api.version = NV_ENCODE_API_FUNCTION_LIST_VER;
+            api.version = profile.fn_list_ver;
             let st = unsafe { create_instance(&mut api) };
             if st != NVENC_OK {
                 bail!("NvEncodeAPICreateInstance failed: {st:?}");
@@ -85,10 +94,10 @@ impl NvencD3d11Encoder {
 
             let mut session_params: NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS =
                 unsafe { std::mem::MaybeUninit::zeroed().assume_init() };
-            session_params.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
+            session_params.version = profile.open_session_ver;
             session_params.deviceType = _NV_ENC_DEVICE_TYPE::NV_ENC_DEVICE_TYPE_DIRECTX;
             session_params.device = d3d_device.as_raw();
-            session_params.apiVersion = NVENCAPI_VERSION;
+            session_params.apiVersion = profile.api_version;
 
             let mut session: *mut c_void = std::ptr::null_mut();
             let st = unsafe { open_session(&mut session_params, &mut session) };
@@ -103,8 +112,8 @@ impl NvencD3d11Encoder {
 
                 let mut preset_cfg: NV_ENC_PRESET_CONFIG =
                     unsafe { std::mem::MaybeUninit::zeroed().assume_init() };
-                preset_cfg.version = NV_ENC_PRESET_CONFIG_VER;
-                preset_cfg.presetCfg.version = NV_ENC_CONFIG_VER;
+                preset_cfg.version = profile.preset_config_ver;
+                preset_cfg.presetCfg.version = profile.config_ver;
 
                 let st = unsafe {
                     get_preset(
@@ -124,7 +133,7 @@ impl NvencD3d11Encoder {
                 let bitrate_bps = bitrate_kbps * 1000;
 
                 let mut encode_config = preset_cfg.presetCfg;
-                encode_config.version = NV_ENC_CONFIG_VER;
+                encode_config.version = profile.config_ver;
                 encode_config.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
                 encode_config.gopLength = gop;
                 // 0 B-frames keeps PTS == DTS so FLV cts=0 stays 100% glitch-free
@@ -160,7 +169,7 @@ impl NvencD3d11Encoder {
 
                 let mut init_params: NV_ENC_INITIALIZE_PARAMS =
                     unsafe { std::mem::MaybeUninit::zeroed().assume_init() };
-                init_params.version = NV_ENC_INITIALIZE_PARAMS_VER;
+                init_params.version = profile.init_params_ver;
                 init_params.encodeGUID = NV_ENC_CODEC_H264_GUID;
                 init_params.presetGUID = NV_ENC_PRESET_P5_GUID;
                 init_params.tuningInfo = NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_HIGH_QUALITY;
@@ -185,7 +194,7 @@ impl NvencD3d11Encoder {
                     .ok_or_else(|| anyhow!("nvEncCreateBitstreamBuffer is null"))?;
                 let mut bs_params: NV_ENC_CREATE_BITSTREAM_BUFFER =
                     unsafe { std::mem::MaybeUninit::zeroed().assume_init() };
-                bs_params.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
+                bs_params.version = profile.create_bs_ver;
                 let st = unsafe { create_bs(session, &mut bs_params) };
                 if st != NVENC_OK || bs_params.bitstreamBuffer.is_null() {
                     bail!("nvEncCreateBitstreamBuffer failed: {st:?}");
@@ -200,12 +209,13 @@ impl NvencD3d11Encoder {
                 Ok(Self {
                     dll,
                     api,
+                    profile,
                     session,
                     bitstream_buf: bs_params.bitstreamBuffer,
                     registered: Vec::with_capacity(4),
                     init_params,
                     encode_config,
-                    scratch: Vec::with_capacity(256 * 1024),
+                    overload_guard: EncoderOverloadGuard::new(fps),
                     width,
                     height,
                     frame_duration_ms: (1000 / fps) as u64,
@@ -245,7 +255,7 @@ impl NvencD3d11Encoder {
 
         let mut reconf_params: NV_ENC_RECONFIGURE_PARAMS =
             unsafe { std::mem::MaybeUninit::zeroed().assume_init() };
-        reconf_params.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+        reconf_params.version = self.profile.reconf_params_ver;
         reconf_params.reInitEncodeParams = self.init_params;
         reconf_params.reInitEncodeParams.encodeConfig = &mut self.encode_config;
 
@@ -256,13 +266,38 @@ impl NvencD3d11Encoder {
         Ok(())
     }
 
+    fn step_down_to_p4(&mut self, avg_ms: f64) {
+        let Some(reconf) = self.api.nvEncReconfigureEncoder else {
+            return;
+        };
+        let prev_preset = self.init_params.presetGUID;
+        self.init_params.presetGUID = NV_ENC_PRESET_P4_GUID;
+        let mut reconf_params: NV_ENC_RECONFIGURE_PARAMS =
+            unsafe { std::mem::MaybeUninit::zeroed().assume_init() };
+        reconf_params.version = self.profile.reconf_params_ver;
+        reconf_params.reInitEncodeParams = self.init_params;
+        reconf_params.reInitEncodeParams.encodeConfig = &mut self.encode_config;
+
+        let st = unsafe { reconf(self.session, &mut reconf_params) };
+        if st == NVENC_OK {
+            self.friendly_name =
+                "NVIDIA NVENC D3D11 (P4 Auto-Balanced + Spatial AQ + 2-Pass)".to_string();
+            tracing::warn!(
+                "NVENC overload guard triggered (avg_enc={avg_ms:.1}ms): stepped preset P5 -> P4"
+            );
+        } else {
+            self.init_params.presetGUID = prev_preset;
+            tracing::warn!("NVENC overload P5 -> P4 reconfigure failed: {st:?}");
+        }
+    }
+
     pub fn sequence_header_annex_b(&self) -> Option<Vec<u8>> {
         let get_seq = self.api.nvEncGetSequenceParams?;
         let mut sps_pps = vec![0u8; 1024];
         let mut out_size: u32 = 0;
         let mut payload: NV_ENC_SEQUENCE_PARAM_PAYLOAD =
             unsafe { std::mem::MaybeUninit::zeroed().assume_init() };
-        payload.version = NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER;
+        payload.version = self.profile.seq_param_ver;
         payload.inBufferSize = sps_pps.len() as u32;
         payload.spsppsBuffer = sps_pps.as_mut_ptr() as *mut c_void;
         payload.outSPSPPSPayloadSize = &mut out_size;
@@ -287,7 +322,7 @@ impl NvencD3d11Encoder {
 
         let mut reg_params: NV_ENC_REGISTER_RESOURCE =
             unsafe { std::mem::MaybeUninit::zeroed().assume_init() };
-        reg_params.version = NV_ENC_REGISTER_RESOURCE_VER;
+        reg_params.version = self.profile.reg_resource_ver;
         reg_params.resourceType = _NV_ENC_INPUT_RESOURCE_TYPE::NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
         reg_params.width = self.width;
         reg_params.height = self.height;
@@ -337,7 +372,7 @@ impl NvencD3d11Encoder {
 
         let mut map_params: NV_ENC_MAP_INPUT_RESOURCE =
             unsafe { std::mem::MaybeUninit::zeroed().assume_init() };
-        map_params.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
+        map_params.version = self.profile.map_resource_ver;
         map_params.registeredResource = registered;
         let st = unsafe { map_fn(self.session, &mut map_params) };
         if st != NVENC_OK || map_params.mappedResource.is_null() {
@@ -345,10 +380,11 @@ impl NvencD3d11Encoder {
         }
         let mapped = map_params.mappedResource;
 
+        let hw_t0 = Instant::now();
         let result = (|| -> Result<()> {
             let mut pic_params: NV_ENC_PIC_PARAMS =
                 unsafe { std::mem::MaybeUninit::zeroed().assume_init() };
-            pic_params.version = NV_ENC_PIC_PARAMS_VER;
+            pic_params.version = self.profile.pic_params_ver;
             pic_params.inputWidth = self.width;
             pic_params.inputHeight = self.height;
             pic_params.inputPitch = 0;
@@ -366,14 +402,15 @@ impl NvencD3d11Encoder {
 
             let mut lock_params: NV_ENC_LOCK_BITSTREAM =
                 unsafe { std::mem::MaybeUninit::zeroed().assume_init() };
-            lock_params.version = NV_ENC_LOCK_BITSTREAM_VER;
+            lock_params.version = self.profile.lock_bs_ver;
             lock_params.outputBitstream = self.bitstream_buf;
             let st = unsafe { lock_fn(self.session, &mut lock_params) };
             if st != NVENC_OK {
                 bail!("nvEncLockBitstream failed: {st:?}");
             }
 
-            self.scratch.clear();
+            let ts = lock_params.outputTimeStamp as u32;
+            let avg_qp = lock_params.frameAvgQP;
             if !lock_params.bitstreamBufferPtr.is_null() && lock_params.bitstreamSizeInBytes > 0 {
                 let slice = unsafe {
                     std::slice::from_raw_parts(
@@ -381,23 +418,23 @@ impl NvencD3d11Encoder {
                         lock_params.bitstreamSizeInBytes as usize,
                     )
                 };
-                self.scratch.extend_from_slice(slice);
-            }
-            let ts = lock_params.outputTimeStamp as u32;
-            let avg_qp = lock_params.frameAvgQP;
-            let _ = unsafe { unlock_fn(self.session, self.bitstream_buf) };
-
-            if !self.scratch.is_empty() {
-                if let Some((tag, is_keyframe)) = flv::build_avc_nalu_tag(&self.scratch, 0) {
+                if let Some((tag, is_keyframe)) = flv::build_avc_nalu_tag(slice, 0) {
                     out_tags.push((tag, ts, is_keyframe, avg_qp));
                 }
             }
+            let _ = unsafe { unlock_fn(self.session, self.bitstream_buf) };
             Ok(())
         })();
 
         // Always unmap input resource even on encode/lock errors
         unsafe {
             let _ = unmap_fn(self.session, mapped);
+        }
+        if result.is_ok() {
+            let hw_ms = hw_t0.elapsed().as_secs_f64() * 1000.0;
+            if let Some(avg_ms) = self.overload_guard.record_ms(hw_ms) {
+                self.step_down_to_p4(avg_ms);
+            }
         }
         result
     }

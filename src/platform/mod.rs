@@ -1,5 +1,121 @@
+#[cfg(any(windows, test))]
+pub mod amf_ffi;
+#[cfg(any(windows, test))]
+pub mod nvenc_abi;
+#[cfg(any(windows, test))]
+pub mod nvenc_ffi;
 #[cfg(windows)]
 pub mod windows;
+
+pub const VENDOR_NVIDIA: u32 = 0x10DE;
+pub const VENDOR_AMD: u32 = 0x1002;
+pub const VENDOR_INTEL: u32 = 0x8086;
+pub const VENDOR_MICROSOFT: u32 = 0x1414;
+
+/// Prevent Windows 11 from parking NulKast on EcoQoS E-cores or degrading
+/// high-resolution waitable timer precision when minimized behind a fullscreen game.
+pub fn disable_power_throttling() {
+    #[cfg(windows)]
+    {
+        use ::windows::Win32::System::Threading::{
+            GetCurrentProcess, ProcessPowerThrottling, SetProcessInformation,
+            PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+            PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION, PROCESS_POWER_THROTTLING_STATE,
+        };
+        let state = PROCESS_POWER_THROTTLING_STATE {
+            Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+            ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION,
+            StateMask: 0,
+        };
+        let ok = unsafe {
+            SetProcessInformation(
+                GetCurrentProcess(),
+                ProcessPowerThrottling,
+                &state as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<PROCESS_POWER_THROTTLING_STATE>() as u32,
+            )
+        };
+        if ok.is_ok() {
+            tracing::info!("Disabled Windows 11 EcoQoS / timer-resolution power throttling");
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterCandidate {
+    pub index: u32,
+    pub name: String,
+    pub vendor_id: u32,
+    pub dedicated_vram_bytes: u64,
+    pub is_software: bool,
+}
+
+/// Rank DXGI hardware adapters across NVIDIA, AMD, and Intel topologies so discrete
+/// GPUs (RTX 2000/3000/4000/5000, Radeon RX 6000/7000/9000, Intel Arc) are always chosen
+/// over integrated GPUs, with optional `NULKAST_ADAPTER` override for testing.
+#[allow(dead_code)]
+pub fn select_preferred_adapter(
+    candidates: &[AdapterCandidate],
+    override_spec: Option<&str>,
+) -> Option<u32> {
+    let hw: Vec<&AdapterCandidate> = candidates
+        .iter()
+        .filter(|a| !a.is_software && a.vendor_id != VENDOR_MICROSOFT)
+        .collect();
+    if hw.is_empty() {
+        return None;
+    }
+
+    if let Some(raw) = override_spec.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = raw.to_ascii_lowercase();
+        if let Ok(idx) = lower.parse::<u32>() {
+            if let Some(found) = hw.iter().find(|a| a.index == idx) {
+                return Some(found.index);
+            }
+        }
+        let target_vendor = match lower.as_str() {
+            "nvidia" | "nv" => Some(VENDOR_NVIDIA),
+            "amd" | "radeon" => Some(VENDOR_AMD),
+            "intel" => Some(VENDOR_INTEL),
+            _ => None,
+        };
+        if let Some(vid) = target_vendor {
+            if let Some(found) = hw
+                .iter()
+                .filter(|a| a.vendor_id == vid)
+                .max_by_key(|a| a.dedicated_vram_bytes)
+            {
+                return Some(found.index);
+            }
+        }
+        if let Some(found) = hw
+            .iter()
+            .find(|a| a.name.to_ascii_lowercase().contains(&lower))
+        {
+            return Some(found.index);
+        }
+    }
+
+    const TWO_GIB: u64 = 2 * 1024 * 1024 * 1024;
+    let score = |a: &AdapterCandidate| -> (u8, u64, u8) {
+        let is_discrete = match a.vendor_id {
+            VENDOR_NVIDIA => true,
+            VENDOR_AMD | VENDOR_INTEL => a.dedicated_vram_bytes >= TWO_GIB,
+            _ => a.dedicated_vram_bytes >= TWO_GIB,
+        };
+        let tier = if is_discrete { 2 } else { 1 };
+        let vendor_tiebreak = match a.vendor_id {
+            VENDOR_NVIDIA => 3,
+            VENDOR_AMD => 2,
+            VENDOR_INTEL => 1,
+            _ => 0,
+        };
+        (tier, a.dedicated_vram_bytes, vendor_tiebreak)
+    };
+
+    hw.into_iter().max_by_key(|a| score(a)).map(|a| a.index)
+}
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,5 +343,114 @@ mod tests {
         let matched = find_source_by_title_key(&sources, "MyGame")
             .expect("must match MyGame window via substring");
         assert_eq!(matched.target, CaptureTarget::Window { hwnd: 7, pid: 42 });
+    }
+
+    #[test]
+    fn selects_discrete_gpu_across_nvidia_amd_and_intel_topologies() {
+        let gib = 1024u64 * 1024 * 1024;
+        let mib = 1024u64 * 1024;
+
+        // 1. Intel iGPU + NVIDIA RTX 5080 + Basic Render
+        let intel_nvidia = vec![
+            AdapterCandidate {
+                index: 0,
+                name: "Intel(R) Graphics".into(),
+                vendor_id: VENDOR_INTEL,
+                dedicated_vram_bytes: 128 * mib,
+                is_software: false,
+            },
+            AdapterCandidate {
+                index: 1,
+                name: "NVIDIA GeForce RTX 5080 Laptop GPU".into(),
+                vendor_id: VENDOR_NVIDIA,
+                dedicated_vram_bytes: 16 * gib,
+                is_software: false,
+            },
+            AdapterCandidate {
+                index: 2,
+                name: "Microsoft Basic Render Driver".into(),
+                vendor_id: VENDOR_MICROSOFT,
+                dedicated_vram_bytes: 0,
+                is_software: true,
+            },
+        ];
+        assert_eq!(select_preferred_adapter(&intel_nvidia, None), Some(1));
+        assert_eq!(select_preferred_adapter(&intel_nvidia, Some("intel")), Some(0));
+
+        // 2. Ryzen iGPU + NVIDIA RTX 3050 Laptop (4GB)
+        let ryzen_3050 = vec![
+            AdapterCandidate {
+                index: 0,
+                name: "AMD Radeon(TM) 680M Graphics".into(),
+                vendor_id: VENDOR_AMD,
+                dedicated_vram_bytes: 512 * mib,
+                is_software: false,
+            },
+            AdapterCandidate {
+                index: 1,
+                name: "NVIDIA GeForce RTX 3050 Laptop GPU".into(),
+                vendor_id: VENDOR_NVIDIA,
+                dedicated_vram_bytes: 4 * gib,
+                is_software: false,
+            },
+        ];
+        assert_eq!(select_preferred_adapter(&ryzen_3050, None), Some(1));
+
+        // 3. AMD Advantage Laptop (Ryzen iGPU + Radeon RX 6700M 10GB)
+        let amd_advantage = vec![
+            AdapterCandidate {
+                index: 0,
+                name: "AMD Radeon(TM) 680M Graphics".into(),
+                vendor_id: VENDOR_AMD,
+                dedicated_vram_bytes: 512 * mib,
+                is_software: false,
+            },
+            AdapterCandidate {
+                index: 1,
+                name: "AMD Radeon RX 6700M".into(),
+                vendor_id: VENDOR_AMD,
+                dedicated_vram_bytes: 10 * gib,
+                is_software: false,
+            },
+        ];
+        assert_eq!(select_preferred_adapter(&amd_advantage, None), Some(1));
+
+        // 4. Intel CPU + AMD Radeon RX 6700 XT Desktop
+        let intel_amd = vec![
+            AdapterCandidate {
+                index: 0,
+                name: "Intel(R) UHD Graphics 770".into(),
+                vendor_id: VENDOR_INTEL,
+                dedicated_vram_bytes: 128 * mib,
+                is_software: false,
+            },
+            AdapterCandidate {
+                index: 1,
+                name: "AMD Radeon RX 6700 XT".into(),
+                vendor_id: VENDOR_AMD,
+                dedicated_vram_bytes: 12 * gib,
+                is_software: false,
+            },
+        ];
+        assert_eq!(select_preferred_adapter(&intel_amd, None), Some(1));
+
+        // 5. Intel CPU + Intel Arc A770
+        let intel_arc = vec![
+            AdapterCandidate {
+                index: 0,
+                name: "Intel(R) UHD Graphics 770".into(),
+                vendor_id: VENDOR_INTEL,
+                dedicated_vram_bytes: 128 * mib,
+                is_software: false,
+            },
+            AdapterCandidate {
+                index: 1,
+                name: "Intel(R) Arc(TM) A770 Graphics".into(),
+                vendor_id: VENDOR_INTEL,
+                dedicated_vram_bytes: 16 * gib,
+                is_software: false,
+            },
+        ];
+        assert_eq!(select_preferred_adapter(&intel_arc, None), Some(1));
     }
 }

@@ -1,20 +1,36 @@
 //! Unified Windows H.264 video encoder backend:
-//! prefers native zero-copy NVIDIA NVENC D3D11 (`nvEncodeAPI64.dll`),
-//! with automatic fallback to Windows Media Foundation H.264 MFT (DXGI -> SW Staging).
+//! - NVIDIA RTX 2000/3000/4000/5000: native zero-copy NVENC D3D11 (`nvEncodeAPI64.dll`, 0 CUDA)
+//! - AMD Radeon RX 6000/7000/9000: native zero-copy AMD AMF D3D11 (`amfrt64.dll`, 0 OpenCL)
+//! - Intel Arc / fallback: zero-churn Windows Media Foundation Hardware H.264 MFT (DXGI -> Staging)
 
+use super::encoder_amf::AmfD3d11Encoder;
 use super::encoder_h264::HardwareH264Encoder;
 use super::encoder_nvenc::NvencD3d11Encoder;
+use crate::platform::{VENDOR_AMD, VENDOR_NVIDIA};
 use crate::protocol::flv;
 use anyhow::Result;
 use std::sync::atomic::AtomicBool;
+use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
+use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 
 pub enum VideoEncoder {
     Nvenc(NvencD3d11Encoder),
+    Amf(AmfD3d11Encoder),
     Mft {
         enc: HardwareH264Encoder,
         switched_to_staging: bool,
     },
+}
+
+fn active_vendor_id(d3d_device: &ID3D11Device) -> u32 {
+    d3d_device
+        .cast::<IDXGIDevice>()
+        .ok()
+        .and_then(|d| unsafe { d.GetAdapter().ok() })
+        .and_then(|a| unsafe { a.GetDesc().ok() })
+        .map(|d| d.VendorId)
+        .unwrap_or(0)
 }
 
 impl VideoEncoder {
@@ -26,12 +42,31 @@ impl VideoEncoder {
         fps: u32,
         bitrate_kbps: u32,
     ) -> Result<Self> {
-        match NvencD3d11Encoder::new(d3d_device, width, height, fps, bitrate_kbps) {
-            Ok(nv) => Ok(VideoEncoder::Nvenc(nv)),
-            Err(e) => {
-                tracing::warn!(
-                    "Native NVENC D3D11 init failed ({e:#}); falling back to Media Foundation MFT"
-                );
+        let override_enc = std::env::var("NULKAST_ENCODER")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase());
+        let vendor = active_vendor_id(d3d_device);
+
+        match override_enc.as_deref() {
+            Some("nvenc") => {
+                return Ok(VideoEncoder::Nvenc(NvencD3d11Encoder::new(
+                    d3d_device,
+                    width,
+                    height,
+                    fps,
+                    bitrate_kbps,
+                )?));
+            }
+            Some("amf") => {
+                return Ok(VideoEncoder::Amf(AmfD3d11Encoder::new(
+                    d3d_device,
+                    width,
+                    height,
+                    fps,
+                    bitrate_kbps,
+                )?));
+            }
+            Some("mft") => {
                 let enc = HardwareH264Encoder::new(
                     d3d_device,
                     d3d_context,
@@ -41,17 +76,60 @@ impl VideoEncoder {
                     bitrate_kbps,
                     true,
                 )?;
-                Ok(VideoEncoder::Mft {
+                return Ok(VideoEncoder::Mft {
                     enc,
                     switched_to_staging: false,
-                })
+                });
+            }
+            _ => {}
+        }
+
+        if vendor == VENDOR_AMD {
+            match AmfD3d11Encoder::new(d3d_device, width, height, fps, bitrate_kbps) {
+                Ok(amf) => return Ok(VideoEncoder::Amf(amf)),
+                Err(e) => {
+                    tracing::warn!(
+                        "Native AMD AMF D3D11 init failed ({e:#}); falling back to Media Foundation MFT"
+                    );
+                }
+            }
+        } else if vendor == VENDOR_NVIDIA {
+            match NvencD3d11Encoder::new(d3d_device, width, height, fps, bitrate_kbps) {
+                Ok(nv) => return Ok(VideoEncoder::Nvenc(nv)),
+                Err(e) => {
+                    tracing::warn!(
+                        "Native NVENC D3D11 init failed ({e:#}); falling back to Media Foundation MFT"
+                    );
+                }
+            }
+        } else {
+            if let Ok(nv) = NvencD3d11Encoder::new(d3d_device, width, height, fps, bitrate_kbps) {
+                return Ok(VideoEncoder::Nvenc(nv));
+            }
+            if let Ok(amf) = AmfD3d11Encoder::new(d3d_device, width, height, fps, bitrate_kbps) {
+                return Ok(VideoEncoder::Amf(amf));
             }
         }
+
+        let enc = HardwareH264Encoder::new(
+            d3d_device,
+            d3d_context,
+            width,
+            height,
+            fps,
+            bitrate_kbps,
+            true,
+        )?;
+        Ok(VideoEncoder::Mft {
+            enc,
+            switched_to_staging: false,
+        })
     }
 
     pub fn friendly_name(&self) -> &str {
         match self {
             VideoEncoder::Nvenc(e) => &e.friendly_name,
+            VideoEncoder::Amf(e) => &e.friendly_name,
             VideoEncoder::Mft { enc, .. } => &enc.friendly_name,
         }
     }
@@ -60,6 +138,7 @@ impl VideoEncoder {
     pub fn avc_sequence_header(&self) -> Option<Vec<u8>> {
         let blob = match self {
             VideoEncoder::Nvenc(e) => e.sequence_header_annex_b(),
+            VideoEncoder::Amf(e) => e.sequence_header_annex_b(),
             VideoEncoder::Mft { enc, .. } => enc.sequence_header_annex_b(),
         }?;
         let (sps, pps) = flv::extract_sps_pps(&blob)?;
@@ -75,13 +154,13 @@ impl VideoEncoder {
     pub fn set_bitrate_kbps(&mut self, kbps: u32) -> Result<()> {
         match self {
             VideoEncoder::Nvenc(e) => e.set_bitrate_kbps(kbps),
+            VideoEncoder::Amf(e) => e.set_bitrate_kbps(kbps),
             VideoEncoder::Mft { enc, .. } => enc.set_bitrate_kbps(kbps),
         }
     }
 
     /// Encode one NV12 GPU texture into FLV AVC NALU tags appended to `out_tags`.
-    /// Returns `Ok(Some(avc_seq_hdr))` if a new sequence header was discovered (either from
-    /// an Annex-B frame when `need_seq_hdr` is true, or after MFT DXGI -> Staging fallback).
+    /// Returns `Ok(Some(avc_seq_hdr))` if a new sequence header was discovered.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_to_flv(
         &mut self,
@@ -100,6 +179,10 @@ impl VideoEncoder {
         out_tags.clear();
         match self {
             VideoEncoder::Nvenc(e) => {
+                e.encode_into_flv(tex, ts_ms, out_tags)?;
+                Ok(None)
+            }
+            VideoEncoder::Amf(e) => {
                 e.encode_into_flv(tex, ts_ms, out_tags)?;
                 Ok(None)
             }

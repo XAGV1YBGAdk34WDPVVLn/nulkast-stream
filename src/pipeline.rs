@@ -176,21 +176,71 @@ impl StreamPipeline {
     }
 }
 
-/// Hybrid sleep + sub-millisecond spin for rock-solid 60.00 FPS pacing on Windows
-/// without wasting CPU (sleeps for bulk of interval, spins only final 1.5 ms).
+/// Windows 10/11 high-resolution kernel waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`)
+/// that delivers ~0.5 ms wakeup accuracy without `timeBeginPeriod(1)` or multi-ms CPU busy-spins.
 #[cfg(windows)]
-fn sleep_until_precise(deadline: Instant, stop: &AtomicBool) {
-    const SPIN_MARGIN: Duration = Duration::from_micros(1_500);
-    while !stop.load(Ordering::Relaxed) {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
+struct HighResWaitableTimer(windows::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+impl HighResWaitableTimer {
+    fn new() -> Self {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::Threading::{
+            CreateWaitableTimerExW, CreateWaitableTimerW, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_ALL_ACCESS,
+        };
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                None,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+            .or_else(|_| CreateWaitableTimerW(None, false, None))
+            .unwrap_or(HANDLE::default())
+        };
+        Self(handle)
+    }
+
+    fn wait_until(&self, deadline: Instant, stop: &AtomicBool, spin_margin: Duration) {
+        use windows::Win32::System::Threading::{SetWaitableTimer, WaitForSingleObject};
+        while !stop.load(Ordering::Relaxed) {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline - now;
+            if remaining > spin_margin {
+                let sleep_dur = remaining - spin_margin;
+                if !self.0.is_invalid() && !self.0 .0.is_null() {
+                    let due_100ns = -((sleep_dur.as_nanos() / 100).max(1) as i64);
+                    let ok = unsafe {
+                        SetWaitableTimer(self.0, &due_100ns, 0, None, None, false).is_ok()
+                    };
+                    if ok {
+                        unsafe {
+                            let _ = WaitForSingleObject(self.0, 250);
+                        }
+                        continue;
+                    }
+                }
+                thread::sleep(sleep_dur);
+            } else if !spin_margin.is_zero() {
+                std::hint::spin_loop();
+            } else {
+                break;
+            }
         }
-        let remaining = deadline - now;
-        if remaining > SPIN_MARGIN {
-            thread::sleep(remaining - SPIN_MARGIN);
-        } else {
-            std::hint::spin_loop();
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResWaitableTimer {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && !self.0 .0.is_null() {
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(self.0);
+            }
         }
     }
 }
@@ -508,6 +558,7 @@ fn run_windows_video_loop(
         stats.set_target_bitrate_kbps(cfg.video_bitrate_kbps);
 
         let mut next_tick = Instant::now();
+        let timer = HighResWaitableTimer::new();
         let mut sent_sps_pps = false;
         let mut drop_until_keyframe = false;
         let mut captured_frames: u64 = 0;
@@ -596,7 +647,7 @@ fn run_windows_video_loop(
                     }
                 }
             }
-            sleep_until_precise(next_tick, &stop);
+            timer.wait_until(next_tick, &stop, Duration::from_micros(150));
             if stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -608,7 +659,10 @@ fn run_windows_video_loop(
             let t0 = Instant::now();
             let nv12_tex = if capture.is_attached() {
                 match capture.acquire_nv12_texture()? {
-                    Some(tex) => tex,
+                    Some(tex) => {
+                        standby.release_buffers();
+                        tex
+                    }
                     None => {
                         if last_standby_draw.elapsed() >= Duration::from_millis(33)
                             || capture.current_nv12_texture().is_none()
@@ -833,10 +887,9 @@ fn run_windows_audio_loop(
     stop: Arc<AtomicBool>,
     stats: Arc<StreamStats>,
 ) -> anyhow::Result<()> {
-    use crate::audio::mixer::{AudioMixer, AAC_FRAME_SAMPLES};
+    use crate::audio::mixer::{AudioMixer, AudioRingBuffer, AAC_FRAME_SAMPLES};
     use crate::platform::windows::audio_wasapi::{run_wasapi_capture, WasapiSource};
     use crate::platform::windows::encoder_aac::WindowsAacEncoder;
-    use std::collections::VecDeque;
     use windows::Win32::Media::MediaFoundation::{
         MFShutdown, MFStartup, MFSTARTUP_NOSOCKET, MF_VERSION,
     };
@@ -853,29 +906,31 @@ fn run_windows_audio_loop(
             flv::build_aac_sequence_header_48k_stereo(),
         ));
 
-        let (game_tx, game_rx) = bounded::<Vec<f32>>(64);
-        let (mic_tx, mic_rx) = bounded::<Vec<f32>>(64);
+        const MAX_AUDIO_QUEUE_SAMPLES: usize = 9_600; // ~100 ms of 48 kHz stereo
+        let game_ring = Arc::new(AudioRingBuffer::new(MAX_AUDIO_QUEUE_SAMPLES));
+        let mic_ring = Arc::new(AudioRingBuffer::new(MAX_AUDIO_QUEUE_SAMPLES));
 
         let mut child_threads = Vec::new();
         if cfg.audio_mode != AudioCaptureMode::Disabled {
             let s = stop.clone();
+            let r = game_ring.clone();
             child_threads.push(spawn_named("nk-wasapi-game", move || {
-                let _ = run_wasapi_capture(WasapiSource::DesktopLoopback, game_tx, s);
+                let _ = run_wasapi_capture(WasapiSource::DesktopLoopback, r, s);
             }));
         }
         if cfg.mic_enabled {
             let s = stop.clone();
+            let r = mic_ring.clone();
             child_threads.push(spawn_named("nk-wasapi-mic", move || {
-                let _ = run_wasapi_capture(WasapiSource::DefaultMicrophone, mic_tx, s);
+                let _ = run_wasapi_capture(WasapiSource::DefaultMicrophone, r, s);
             }));
         }
 
-        let mut game_q: VecDeque<f32> = VecDeque::with_capacity(16384);
-        let mut mic_q: VecDeque<f32> = VecDeque::with_capacity(16384);
         let mut game_frame = vec![0.0f32; AAC_FRAME_SAMPLES * 2];
         let mut mic_frame = vec![0.0f32; AAC_FRAME_SAMPLES * 2];
         let mut mixed_i16 = Vec::with_capacity(AAC_FRAME_SAMPLES * 2);
         let mut mixer = AudioMixer::new();
+        let timer = HighResWaitableTimer::new();
 
         // Sample-accurate 48 kHz audio clock locked to session_epoch (zero cumulative drift)
         let mut audio_frame_idx: u64 = 0;
@@ -883,45 +938,22 @@ fn run_windows_audio_loop(
         let mut aac_sent_win: u64 = 0;
         let mut aac_dropped_win: u64 = 0;
         let mut game_underrun_frames: u64 = 0;
-        let mut overruns_trimmed: u64 = 0;
         let mut game_peak_max_db: f32 = -100.0;
         let mut mic_peak_max_db: f32 = -100.0;
 
         while !stop.load(Ordering::Relaxed) {
             let deadline = session_epoch
                 + Duration::from_nanos((audio_frame_idx * 1024 * 1_000_000_000) / 48_000);
-            sleep_until_precise(deadline, &stop);
+            timer.wait_until(deadline, &stop, Duration::ZERO);
             if stop.load(Ordering::Relaxed) {
                 break;
             }
 
-            const MAX_AUDIO_QUEUE_SAMPLES: usize = 9_600; // ~100 ms of 48 kHz stereo
-            while let Ok(chunk) = game_rx.try_recv() {
-                game_q.extend(chunk);
-                if game_q.len() > MAX_AUDIO_QUEUE_SAMPLES {
-                    let excess = game_q.len() - MAX_AUDIO_QUEUE_SAMPLES;
-                    game_q.drain(..excess);
-                    overruns_trimmed += 1;
-                }
-            }
-            while let Ok(chunk) = mic_rx.try_recv() {
-                mic_q.extend(chunk);
-                if mic_q.len() > MAX_AUDIO_QUEUE_SAMPLES {
-                    let excess = mic_q.len() - MAX_AUDIO_QUEUE_SAMPLES;
-                    mic_q.drain(..excess);
-                    overruns_trimmed += 1;
-                }
-            }
-
-            if cfg.audio_mode != AudioCaptureMode::Disabled && game_q.len() < game_frame.len() {
+            let popped_game = game_ring.pop_into(&mut game_frame);
+            if cfg.audio_mode != AudioCaptureMode::Disabled && popped_game < game_frame.len() {
                 game_underrun_frames += 1;
             }
-            for s in &mut game_frame {
-                *s = game_q.pop_front().unwrap_or(0.0);
-            }
-            for s in &mut mic_frame {
-                *s = mic_q.pop_front().unwrap_or(0.0);
-            }
+            let _ = mic_ring.pop_into(&mut mic_frame);
 
             let game_vol = stats.game_volume_x100.load(Ordering::Relaxed) as f32 / 100.0;
             let game_muted = stats.game_muted.load(Ordering::Relaxed);
@@ -965,15 +997,15 @@ fn run_windows_audio_loop(
 
             if last_audio_hb.elapsed() >= Duration::from_secs(30) {
                 last_audio_hb = Instant::now();
+                let overruns_trimmed = game_ring.take_overruns() + mic_ring.take_overruns();
                 tracing::info!(
                     "Audio heartbeat: aac_sent={aac_sent_win}, aac_dropped={aac_dropped_win}, game_peak={game_peak_max_db:.1}dB, mic_peak={mic_peak_max_db:.1}dB, game_q={}, mic_q={}, underruns={game_underrun_frames}, overruns_trimmed={overruns_trimmed}",
-                    game_q.len(),
-                    mic_q.len(),
+                    game_ring.len(),
+                    mic_ring.len(),
                 );
                 aac_sent_win = 0;
                 aac_dropped_win = 0;
                 game_underrun_frames = 0;
-                overruns_trimmed = 0;
                 game_peak_max_db = -100.0;
                 mic_peak_max_db = -100.0;
             }

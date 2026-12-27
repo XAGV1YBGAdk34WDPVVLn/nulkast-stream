@@ -32,16 +32,27 @@ impl StandbyRenderer {
         } else {
             sanitized
         };
-        let buf = vec![0u8; (width as usize) * (height as usize) * 4];
         Self {
             width,
             height,
             target_name: display_name,
-            buf,
-            gx1: vec![0.0; width as usize],
-            gx2: vec![0.0; width as usize],
-            gy1: vec![0.0; height as usize],
-            gy2: vec![0.0; height as usize],
+            buf: Vec::new(),
+            gx1: Vec::new(),
+            gx2: Vec::new(),
+            gy1: Vec::new(),
+            gy2: Vec::new(),
+        }
+    }
+
+    /// Release ~1.5 MB of pixel and LUT buffers while a live game window is attached.
+    #[allow(dead_code)]
+    pub fn release_buffers(&mut self) {
+        if !self.buf.is_empty() {
+            self.buf = Vec::new();
+            self.gx1 = Vec::new();
+            self.gx2 = Vec::new();
+            self.gy1 = Vec::new();
+            self.gy2 = Vec::new();
         }
     }
 
@@ -49,6 +60,14 @@ impl StandbyRenderer {
     pub fn render(&mut self, t_secs: f32) -> &[u8] {
         let w = self.width as usize;
         let h = self.height as usize;
+        let needed = w * h * 4;
+        if self.buf.len() != needed {
+            self.buf.resize(needed, 0);
+            self.gx1.resize(w, 0.0);
+            self.gx2.resize(w, 0.0);
+            self.gy1.resize(h, 0.0);
+            self.gy2.resize(h, 0.0);
+        }
         let inv_w = 1.0 / (w.max(1) as f32);
         let inv_h = 1.0 / (h.max(1) as f32);
 

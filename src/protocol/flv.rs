@@ -1,11 +1,9 @@
 //! Pure-Rust FLV video/audio tag builder & H.264 Annex-B -> AVCC converter
 //! compliant with Twitch RTMP/RTMPS ingest specifications.
 
-/// Split an H.264 Annex-B byte stream (`00 00 01` or `00 00 00 01` start codes)
-/// into individual raw NAL units (without start codes).
-/// Jumps directly between `0x00` bytes for fast scanning of large IDR frames.
-pub fn split_annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
-    let mut nalus = Vec::with_capacity(4);
+/// Visit each H.264 Annex-B NAL unit (`00 00 01` or `00 00 00 01` start codes)
+/// without allocating an intermediate `Vec`. Jumps directly between `0x00` bytes.
+pub fn for_each_annex_b_nalu<'a, F: FnMut(&'a [u8])>(data: &'a [u8], mut f: F) {
     let len = data.len();
     let mut i = 0;
     let mut start_opt: Option<usize> = None;
@@ -30,7 +28,7 @@ pub fn split_annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
         if start_code_len > 0 {
             if let Some(start) = start_opt {
                 if pos > start {
-                    nalus.push(&data[start..pos]);
+                    f(&data[start..pos]);
                 }
             }
             i = pos + start_code_len;
@@ -42,10 +40,16 @@ pub fn split_annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
 
     if let Some(start) = start_opt {
         if len > start {
-            nalus.push(&data[start..len]);
+            f(&data[start..len]);
         }
     }
+}
 
+/// Split an H.264 Annex-B byte stream (`00 00 01` or `00 00 00 01` start codes)
+/// into individual raw NAL units (without start codes).
+pub fn split_annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
+    let mut nalus = Vec::with_capacity(4);
+    for_each_annex_b_nalu(data, |n| nalus.push(n));
     nalus
 }
 
@@ -116,7 +120,6 @@ pub fn build_avc_sequence_header(sps: &[u8], pps: &[u8]) -> Option<Vec<u8>> {
 /// and prefixes each remaining NALU with its 4-byte big-endian length in a single pass.
 /// Returns `(flv_tag_body, is_keyframe)`.
 pub fn build_avc_nalu_tag(annex_b: &[u8], cts_ms: i32) -> Option<(Vec<u8>, bool)> {
-    let nalus = split_annex_b_nalus(annex_b);
     let mut is_keyframe = false;
     let mut out = Vec::with_capacity(5 + annex_b.len() + 8);
     let cts = cts_ms.clamp(-8_388_608, 8_388_607);
@@ -129,20 +132,20 @@ pub fn build_avc_nalu_tag(annex_b: &[u8], cts_ms: i32) -> Option<(Vec<u8>, bool)
         (cts & 0xFF) as u8,
     ]);
 
-    for nalu in nalus {
+    for_each_annex_b_nalu(annex_b, |nalu| {
         if nalu.is_empty() {
-            continue;
+            return;
         }
         let nal_type = nalu[0] & 0x1F;
         match nal_type {
             // Skip SPS(7), PPS(8), AUD(9) in per-frame NALU payload
-            7 | 8 | 9 => continue,
+            7 | 8 | 9 => return,
             5 => is_keyframe = true,
             _ => {}
         }
         out.extend_from_slice(&(nalu.len() as u32).to_be_bytes());
         out.extend_from_slice(nalu);
-    }
+    });
 
     if out.len() <= 5 {
         return None;

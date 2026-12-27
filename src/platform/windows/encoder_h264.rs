@@ -91,6 +91,8 @@ pub struct HardwareH264Encoder {
     height: u32,
     provides_samples: bool,
     output_buf_size: u32,
+    reusable_out_sample: Option<IMFSample>,
+    reusable_out_buf: Option<IMFMediaBuffer>,
     pending_need_input: u32,
     need_input_timeouts: u32,
     output_errors_logged: u32,
@@ -468,6 +470,17 @@ impl HardwareH264Encoder {
             (out_stream_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
         let output_buf_size = out_stream_info.cbSize.max(512 * 1024);
 
+        let (reusable_out_sample, reusable_out_buf) = if !provides_samples {
+            let s: IMFSample = unsafe { MFCreateSample()? };
+            let b: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(output_buf_size)? };
+            unsafe {
+                s.AddBuffer(&b)?;
+            }
+            (Some(s), Some(b))
+        } else {
+            (None, None)
+        };
+
         tracing::info!(
             "{chosen_name}: is_async={is_async}, use_dxgi={use_dxgi}, provides_samples={provides_samples}, out_buf_size={output_buf_size}"
         );
@@ -487,6 +500,8 @@ impl HardwareH264Encoder {
             height,
             provides_samples,
             output_buf_size,
+            reusable_out_sample,
+            reusable_out_buf,
             pending_need_input: 0,
             need_input_timeouts: 0,
             output_errors_logged: 0,
@@ -688,7 +703,29 @@ impl HardwareH264Encoder {
             }
 
             if !drained_any {
-                std::thread::sleep(Duration::from_micros(500));
+                // Blocking GetEvent(0) wakes immediately on MFT event without 500us timer oversleep
+                if let Ok(ev) = unsafe { eg.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)) } {
+                    let ev_type = unsafe { ev.GetType().unwrap_or(0) };
+                    let ev_status = unsafe { ev.GetStatus() };
+                    if ev_type == ME_ERROR || ev_status.is_err() {
+                        tracing::error!(
+                            "{}: async MFT event error type={ev_type}, status={ev_status:?}",
+                            self.friendly_name
+                        );
+                        self.fatal_output_error = true;
+                    }
+                    match ev_type {
+                        ME_TRANSFORM_NEED_INPUT => self.pending_need_input += 1,
+                        ME_TRANSFORM_HAVE_OUTPUT => {
+                            if let Some(pkt) = self.read_one_output()? {
+                                packets.push(pkt);
+                            }
+                        }
+                        _ => {}
+                    }
+                } else {
+                    break;
+                }
             }
         }
         Ok(())
@@ -707,12 +744,23 @@ impl HardwareH264Encoder {
             let sample_opt = if self.provides_samples {
                 None
             } else {
-                let s: IMFSample = unsafe { MFCreateSample()? };
-                let b: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(self.output_buf_size)? };
-                unsafe {
-                    s.AddBuffer(&b)?;
+                if let Some(ref b) = self.reusable_out_buf {
+                    unsafe {
+                        let _ = b.SetCurrentLength(0);
+                    }
                 }
-                Some(s)
+                if let Some(ref s) = self.reusable_out_sample {
+                    Some(s.clone())
+                } else {
+                    let s: IMFSample = unsafe { MFCreateSample()? };
+                    let b: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(self.output_buf_size)? };
+                    unsafe {
+                        s.AddBuffer(&b)?;
+                    }
+                    self.reusable_out_buf = Some(b);
+                    self.reusable_out_sample = Some(s.clone());
+                    Some(s)
+                }
             };
 
             let mut out_buf = MFT_OUTPUT_DATA_BUFFER {
@@ -741,6 +789,8 @@ impl HardwareH264Encoder {
                         self.provides_samples =
                             (info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
                         self.output_buf_size = info.cbSize.max(512 * 1024);
+                        self.reusable_out_sample = None;
+                        self.reusable_out_buf = None;
                     }
                     continue;
                 }
@@ -787,6 +837,11 @@ impl Drop for HardwareH264Encoder {
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         }
+        self.reusable_out_sample = None;
+        self.reusable_out_buf = None;
+        self.event_gen = None;
+        self.staging_tex = None;
+        self._dxgi_manager = None;
         if let Ok(shutdown) = self.mft.cast::<IMFShutdown>() {
             unsafe {
                 let _ = shutdown.Shutdown();

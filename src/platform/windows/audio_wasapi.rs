@@ -1,21 +1,24 @@
-//! Lightweight WASAPI audio capture for Desktop Loopback and Microphone.
-//! Resamples captured audio directly to 48 kHz stereo f32 and sends into a bounded channel.
+//! Lightweight event-driven WASAPI audio capture for Desktop Loopback and Microphone.
+//! Decodes & resamples directly into a pre-allocated `AudioRingBuffer` (0 heap allocations/sec).
 
-use crate::audio::mixer::{decode_pcm_bytes, resample_to_48k_stereo, PcmSampleFormat};
+use crate::audio::mixer::{
+    decode_pcm_bytes, resample_to_48k_stereo, AudioRingBuffer, PcmSampleFormat,
+};
 use anyhow::{bail, Context, Result};
-use crossbeam_channel::Sender;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::{
     eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
     MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
-    AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX,
+    AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
     COINIT_MULTITHREADED,
 };
+use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
 const WAVE_FORMAT_PCM: u16 = 1;
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
@@ -23,14 +26,24 @@ const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
 
 // KSDATAFORMAT_SUBTYPE_PCM:        {00000001-0000-0010-8000-00aa00389b71}
 const SUBTYPE_PCM_LE: [u8; 16] = [
-    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
-    0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
 ];
 // KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: {00000003-0000-0010-8000-00aa00389b71}
 const SUBTYPE_IEEE_FLOAT_LE: [u8; 16] = [
-    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00,
-    0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71,
 ];
+
+struct EventGuard(HANDLE);
+
+impl Drop for EventGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
 
 fn detect_pcm_format(mix_fmt_ptr: *const WAVEFORMATEX) -> Result<PcmSampleFormat> {
     let mix_fmt = unsafe { *mix_fmt_ptr };
@@ -45,7 +58,6 @@ fn detect_pcm_format(mix_fmt_ptr: *const WAVEFORMATEX) -> Result<PcmSampleFormat
             _ => bail!("Unsupported PCM bit depth: {bits}"),
         },
         WAVE_FORMAT_EXTENSIBLE if mix_fmt.cbSize >= 22 => {
-            // WAVEFORMATEXTENSIBLE layout: WAVEFORMATEX (18 bytes) + Samples (2) + dwChannelMask (4) + SubFormat (16)
             let base = mix_fmt_ptr as *const u8;
             let subformat_offset = std::mem::size_of::<WAVEFORMATEX>() + 6;
             let mut guid_bytes = [0u8; 16];
@@ -79,11 +91,11 @@ pub enum WasapiSource {
     DefaultMicrophone,
 }
 
-/// Runs a WASAPI capture loop on the current thread until `stop` becomes true.
+/// Runs an event-driven WASAPI capture loop on the current thread until `stop` becomes true.
 /// Automatically recovers if the default audio device disconnects or changes.
 pub fn run_wasapi_capture(
     source: WasapiSource,
-    tx: Sender<Vec<f32>>,
+    ring: Arc<AudioRingBuffer>,
     stop: Arc<AtomicBool>,
 ) -> Result<()> {
     unsafe {
@@ -91,7 +103,7 @@ pub fn run_wasapi_capture(
     }
 
     while !stop.load(Ordering::Relaxed) {
-        if let Err(e) = capture_inner(source, &tx, &stop) {
+        if let Err(e) = capture_inner(source, &ring, &stop) {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
@@ -113,7 +125,7 @@ pub fn run_wasapi_capture(
 
 fn capture_inner(
     source: WasapiSource,
-    tx: &Sender<Vec<f32>>,
+    ring: &AudioRingBuffer,
     stop: &Arc<AtomicBool>,
 ) -> Result<()> {
     let enumerator: IMMDeviceEnumerator = unsafe {
@@ -155,20 +167,42 @@ fn capture_inner(
     };
     let bytes_per_sample = (mix_fmt.wBitsPerSample / 8) as usize;
 
-    // 40 ms shared-mode buffer (low latency, zero glitches)
-    let buffer_duration_100ns: i64 = 400_000;
-    let init_res = unsafe {
-        audio_client
-            .Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                flags,
-                buffer_duration_100ns,
-                0,
-                mix_fmt_ptr,
-                None,
-            )
-            .context("IAudioClient::Initialize failed")
-    };
+    // Prefer kernel event-driven WASAPI wakeup (0 polling CPU); fall back cleanly if rejected
+    let mut event_guard: Option<EventGuard> = None;
+    let mut using_event = false;
+    let init_res = (|| -> Result<()> {
+        if let Ok(ev) = unsafe { CreateEventW(None, false, false, None) } {
+            let guard = EventGuard(ev);
+            let ev_init = unsafe {
+                audio_client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    flags | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                    200_000, // 20 ms low-latency event buffer
+                    0,
+                    mix_fmt_ptr,
+                    None,
+                )
+            };
+            if ev_init.is_ok() && unsafe { audio_client.SetEventHandle(guard.0) }.is_ok() {
+                using_event = true;
+                event_guard = Some(guard);
+                return Ok(());
+            }
+        }
+        unsafe {
+            audio_client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    flags,
+                    400_000, // 40 ms shared buffer fallback
+                    0,
+                    mix_fmt_ptr,
+                    None,
+                )
+                .context("IAudioClient::Initialize failed")
+        }
+    })();
+
     unsafe {
         CoTaskMemFree(Some(mix_fmt_ptr as *const _));
     }
@@ -184,7 +218,7 @@ fn capture_inner(
         audio_client.Start().context("IAudioClient::Start failed")?;
     }
     tracing::info!(
-        "WASAPI {source:?}: {sample_rate}Hz, {channels}ch, fmt={sample_fmt:?}, fast_48k_stereo={}",
+        "WASAPI {source:?}: {sample_rate}Hz, {channels}ch, fmt={sample_fmt:?}, fast_48k_stereo={}, event_driven={using_event}",
         sample_rate == 48_000 && channels == 2
     );
 
@@ -199,7 +233,13 @@ fn capture_inner(
                     .context("IAudioCaptureClient::GetNextPacketSize failed")?
             };
             if packet_frames == 0 {
-                std::thread::sleep(Duration::from_millis(4));
+                if let Some(ref ev) = event_guard {
+                    unsafe {
+                        let _ = WaitForSingleObject(ev.0, 15);
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(8));
+                }
                 continue;
             }
 
@@ -218,41 +258,31 @@ fn capture_inner(
                 let is_silent =
                     (buf_flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
 
-                if sample_rate == 48_000 && channels == 2 {
-                    // Fast path (99% of Windows PCs): decode directly into exact-sized 48kHz stereo chunk
-                    let mut chunk = Vec::with_capacity(total_samples);
-                    if is_silent {
-                        chunk.resize(total_samples, 0.0);
-                    } else {
-                        let byte_len = total_samples * bytes_per_sample;
-                        let raw = unsafe { std::slice::from_raw_parts(data_ptr, byte_len) };
-                        decode_pcm_bytes(raw, sample_fmt, &mut chunk);
-                    }
-                    unsafe {
-                        let _ = capture_client.ReleaseBuffer(num_frames);
-                    }
-                    if !chunk.is_empty() {
-                        let _ = tx.try_send(chunk);
-                    }
+                scratch_in.clear();
+                if is_silent {
+                    scratch_in.resize(total_samples, 0.0);
                 } else {
-                    scratch_in.clear();
-                    if is_silent {
-                        scratch_in.resize(total_samples, 0.0);
+                    let byte_len = total_samples * bytes_per_sample;
+                    let raw = unsafe { std::slice::from_raw_parts(data_ptr, byte_len) };
+                    decode_pcm_bytes(raw, sample_fmt, &mut scratch_in);
+                }
+                unsafe {
+                    let _ = capture_client.ReleaseBuffer(num_frames);
+                }
+
+                if !scratch_in.is_empty() {
+                    if sample_rate == 48_000 && channels == 2 {
+                        ring.push_slice(&scratch_in);
                     } else {
-                        let byte_len = total_samples * bytes_per_sample;
-                        let raw = unsafe { std::slice::from_raw_parts(data_ptr, byte_len) };
-                        decode_pcm_bytes(raw, sample_fmt, &mut scratch_in);
-                    }
-
-                    unsafe {
-                        let _ = capture_client.ReleaseBuffer(num_frames);
-                    }
-
-                    if !scratch_in.is_empty() {
                         scratch_48k.clear();
-                        resample_to_48k_stereo(&scratch_in, channels, sample_rate, &mut scratch_48k);
+                        resample_to_48k_stereo(
+                            &scratch_in,
+                            channels,
+                            sample_rate,
+                            &mut scratch_48k,
+                        );
                         if !scratch_48k.is_empty() {
-                            let _ = tx.try_send(scratch_48k.clone());
+                            ring.push_slice(&scratch_48k);
                         }
                     }
                 }
