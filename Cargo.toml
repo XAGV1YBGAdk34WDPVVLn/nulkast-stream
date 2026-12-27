@@ -1,12 +1,12 @@
 [package]
 name = "nulkast"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "Zero-bloat native Windows NVIDIA hardware game streamer for Twitch (RTMPS)"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/XAGV1YBGAdk34WDPVVLn/nulkast-stream"
-keywords = ["streaming", "twitch", "rtmps", "nvenc", "windows"]
+keywords = ["streaming", "twitch", "rtmps", "nvenc", "amf", "windows"]
 
 [dependencies]
 anyhow = "1.0"

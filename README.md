@@ -1,8 +1,8 @@
 # NulKast (`nulkast.exe`)
 
-A lean, zero-bloat, zero-copy native Windows game streamer for **Twitch (RTMPS)** and custom RTMP(S) servers — compiled to a **single ~5.7 MB standalone `.exe`** with zero external DLLs, zero Electron/Chromium, and **zero CUDA context** so 3D games and local LLMs keep 100% of your GPU's CUDA/Tensor Cores and VRAM.
+A lean, zero-bloat, zero-copy native Windows game streamer for **Twitch (RTMPS)** and custom RTMP(S) servers — compiled to a **single ~5.9 MB standalone `.exe`** with zero external DLLs, zero Electron/Chromium, and **zero CUDA context** so 3D games and local LLMs keep 100% of your GPU's CUDA/Tensor Cores and VRAM.
 
-> **Typical 1080p60 live footprint:** ~180 MB RAM (~0.5% CPU on 24-thread laptop), 0 dropped frames on NVIDIA NVENC D3D11. Add `--no-ui` to skip the GUI OpenGL driver completely for even lower RAM in headless/background streaming.
+> **Typical 1080p60 live footprint:** ~180–188 MB RAM (~0.25–0.35% CPU on 24-thread laptop), 0 dropped frames on NVIDIA NVENC D3D11. Add `--no-ui` to skip the GUI OpenGL driver completely for even lower RAM in headless/background streaming.
 
 ---
 
@@ -38,7 +38,7 @@ To be completely transparent about what has been verified on physical silicon ve
 
 | Hardware / Encoder Path | Verification Method | Status |
 | --- | --- | --- |
-| **NVIDIA GeForce RTX 5080 Laptop GPU (`NVENC 12.1` D3D11)** | **Physical hardware — live Twitch RTMPS streaming** (1080p60 6000 kbps, ~0.5% CPU, ~180 MB RAM, 0 dropped frames) | Live-tested on physical GPU |
+| **NVIDIA GeForce RTX 5080 Laptop GPU (`NVENC 12.1` D3D11)** | **Physical hardware — live Twitch RTMPS streaming** (1080p60 6000 kbps, ~0.25–0.35% CPU, ~180–188 MB RAM, 0 dropped frames) | Live-tested on physical GPU |
 | **Intel Integrated Graphics (`0x8086`) + Media Foundation MFT** | **Physical silicon — local `--dry-run --headless` test** on the same hybrid laptop (`NULKAST_ADAPTER=intel NULKAST_ENCODER=mft`) | Local dry-run tested on physical GPU |
 | **NVIDIA RTX 2000 / 3000 / 4000 Legacy Drivers (`NVENC 11.0–12.0`)** | **Real-driver ABI emulation** (`NULKAST_MAX_NVENC_API=11.0` against NVIDIA's real `nvEncodeAPI64.dll` on Windows: 60.1 FPS, 0 dropped) + **in-process C-ABI mock NVENC driver** in `cargo test` validating strict `11.0`–`12.1` struct headers, ABR reconfigure, and `P5 → P4` overload guard | Emulated (real driver ABI + C-ABI mock; physical RTX 3000 test pending) |
 | **AMD Radeon RX 6000 / 7000 / 9000 (`amfrt64.dll` AMF D3D11)** | **In-process Win64 C-ABI vtable mock `amfrt64` driver emulator** + **multi-GPU DXGI topology matrix** in `cargo test` (verifying `InitDX11`, `AMFVideoEncoderVCE_AVC`, Quality + VBAQ + High-Motion Boost, `ExtraData` SPS/PPS, ABR, and hardware QP) | **Emulated only — not yet tested on physical AMD hardware** |
@@ -57,7 +57,7 @@ Environment variables can force a specific GPU adapter, encoder backend, or NVEN
 
 ## Quick Start (Pre-Built Release — 60 Seconds)
 
-1. **Download:** Grab `nulkast-v0.1.0-windows-x86_64.zip` (or `nulkast.exe`) from **GitHub Releases**, extract it anywhere, and launch `nulkast.exe`.
+1. **Download:** Grab `nulkast-v0.2.0-windows-x86_64.zip` (or `nulkast.exe`) from **GitHub Releases**, extract it anywhere, and launch `nulkast.exe`.
 2. **Connect Twitch:**
    - **Recommended:** In **Card 4 (Twitch Channel)**, click **Sign in with Twitch**, approve the code in your browser, and NulKast automatically syncs and encrypts your Stream Key locally with Windows DPAPI.
    - **Manual / Custom RTMP(S):** In **Card 3 (Twitch Ingest & NVENC Settings)**, pick an ingest server (or enter a custom `rtmps://` / `rtmp://` URL) and paste your Stream Key.
@@ -115,7 +115,7 @@ Zero Rust or MinGW toolchains required on your host machine; everything compiles
 git clone https://github.com/XAGV1YBGAdk34WDPVVLn/nulkast-stream.git
 cd nulkast-stream
 
-# Run all 34 unit tests & C-ABI GPU driver emulation tests inside Docker
+# Run all 35 unit tests & C-ABI GPU driver emulation tests inside Docker
 make test
 
 # Cross-compile standalone Windows binary -> dist/nulkast.exe
@@ -160,6 +160,7 @@ cargo build --release
 ```text
 src/
 ├── main.rs                    # Entrypoint, CLI parser, --diag, log rotation & panic hook
+├── icon.rs                    # Embedded 64x64 RGBA runtime window/taskbar icon
 ├── config.rs                  # TOML config, video presets, Windows DPAPI secret protection
 ├── pipeline.rs                # Lock-free multi-threaded Video/Audio/Network orchestration + heartbeats
 ├── abr.rs                     # AIMD dynamic adaptive bitrate controller

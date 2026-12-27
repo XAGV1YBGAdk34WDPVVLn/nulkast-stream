@@ -347,7 +347,7 @@ impl RtmpPublisher {
             audio_sample_rate: Some(48_000),
             audio_channels: Some(2),
             audio_is_stereo: Some(true),
-            encoder: Some("NulKast 0.1".to_string()),
+            encoder: Some(format!("NulKast {}", env!("CARGO_PKG_VERSION"))),
         };
         let meta_res = publisher
             .session
