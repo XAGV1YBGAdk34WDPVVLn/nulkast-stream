@@ -1,4 +1,10 @@
 /target
 /dist
 *.log
+*.log.*
 config.toml
+nulkast.toml
+*.exe
+*.zip
+*.sha256
+SHA256SUMS.txt
