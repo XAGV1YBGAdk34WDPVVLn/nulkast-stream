@@ -12,6 +12,10 @@ pub struct StandbyRenderer {
     height: u32,
     target_name: String,
     buf: Vec<u8>,
+    gx1: Vec<f32>,
+    gx2: Vec<f32>,
+    gy1: Vec<f32>,
+    gy2: Vec<f32>,
 }
 
 impl StandbyRenderer {
@@ -34,6 +38,10 @@ impl StandbyRenderer {
             height,
             target_name: display_name,
             buf,
+            gx1: vec![0.0; width as usize],
+            gx2: vec![0.0; width as usize],
+            gy1: vec![0.0; height as usize],
+            gy2: vec![0.0; height as usize],
         }
     }
 
@@ -50,29 +58,38 @@ impl StandbyRenderer {
         let cx2 = 0.72 + 0.14 * (t_secs * 0.39).cos();
         let cy2 = 0.62 + 0.14 * (t_secs * 0.51).sin();
 
+        // Precompute separable 1D Gaussian lookup tables (2,000 exp() vs 460,800 per frame)
+        for x in 0..w {
+            let u = x as f32 * inv_w;
+            let dx1 = (u - cx1) * 1.45;
+            let dx2 = (u - cx2) * 1.45;
+            self.gx1[x] = (-dx1 * dx1 * 4.5).exp() * 0.62;
+            self.gx2[x] = (-dx2 * dx2 * 5.2).exp() * 0.42;
+        }
+        for y in 0..h {
+            let v = y as f32 * inv_h;
+            let dy1 = v - cy1;
+            let dy2 = v - cy2;
+            self.gy1[y] = (-dy1 * dy1 * 4.5).exp();
+            self.gy2[y] = (-dy2 * dy2 * 5.2).exp();
+        }
+
         // Background synthwave gradient + drifting Twitch-purple & teal aurora glow
         for y in 0..h {
             let v = y as f32 * inv_h;
             let base_r = 11.0 + (28.0 - 11.0) * v;
             let base_g = 8.0 + (16.0 - 8.0) * v;
             let base_b = 24.0 + (54.0 - 24.0) * v;
+            let gy1 = self.gy1[y];
+            let gy2 = self.gy2[y];
 
             // Subtle horizontal scanline feel
             let scan = if y % 3 == 0 { 0.94 } else { 1.0 };
 
             let row_offset = y * w * 4;
             for x in 0..w {
-                let u = x as f32 * inv_w;
-
-                let dx1 = (u - cx1) * 1.45;
-                let dy1 = v - cy1;
-                let d1 = dx1 * dx1 + dy1 * dy1;
-                let g1 = (-d1 * 4.5).exp() * 0.62; // Twitch purple #9146ff glow
-
-                let dx2 = (u - cx2) * 1.45;
-                let dy2 = v - cy2;
-                let d2 = dx2 * dx2 + dy2 * dy2;
-                let g2 = (-d2 * 5.2).exp() * 0.42; // Teal #28d7c8 glow
+                let g1 = self.gx1[x] * gy1;
+                let g2 = self.gx2[x] * gy2;
 
                 let r = ((base_r + g1 * 145.0 + g2 * 40.0) * scan).clamp(0.0, 255.0) as u8;
                 let g = ((base_g + g1 * 70.0 + g2 * 215.0) * scan).clamp(0.0, 255.0) as u8;

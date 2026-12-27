@@ -1,16 +1,17 @@
+mod twitch_panel;
+
 use crate::config::{AppConfig, AudioCaptureMode, VideoPreset, TWITCH_INGEST_SERVERS};
 use crate::pipeline::StreamPipeline;
 use crate::platform::{enumerate_sources, find_source_by_title_key, CaptureSource, CaptureTarget};
 use crate::stats::{StreamState, StreamStats};
-use crate::twitch::{self, CategoryItem, ChannelInfo, ChannelUpdateRequest, TwitchClient};
+use crate::twitch::{CategoryItem, ChannelInfo};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke, Vec2};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 
-enum TwitchUiEvent {
+pub(super) enum TwitchUiEvent {
     DeviceCodeReady {
         user_code: String,
         verification_uri: String,
@@ -37,7 +38,7 @@ enum TwitchUiEvent {
 }
 
 pub struct NulKastApp {
-    cfg: AppConfig,
+    pub(super) cfg: AppConfig,
     sources: Vec<CaptureSource>,
     selected_source_idx: usize,
     watch_window_input: String,
@@ -46,21 +47,21 @@ pub struct NulKastApp {
     pipeline: Option<StreamPipeline>,
 
     // Twitch API state
-    twitch_tx: Sender<TwitchUiEvent>,
-    twitch_rx: Receiver<TwitchUiEvent>,
-    twitch_busy: bool,
-    twitch_status: String,
-    twitch_auth_code: Option<(String, String)>, // (user_code, verification_uri)
-    twitch_opened_browser: bool,
-    twitch_title: String,
-    twitch_game_id: String,
-    twitch_game_name: String,
-    twitch_category_query: String,
-    twitch_category_results: Vec<CategoryItem>,
-    twitch_tags_input: String,
-    twitch_lang: String,
-    twitch_viewer_count: Option<u64>,
-    last_viewer_poll: Instant,
+    pub(super) twitch_tx: Sender<TwitchUiEvent>,
+    pub(super) twitch_rx: Receiver<TwitchUiEvent>,
+    pub(super) twitch_busy: bool,
+    pub(super) twitch_status: String,
+    pub(super) twitch_auth_code: Option<(String, String)>,
+    pub(super) twitch_opened_browser: bool,
+    pub(super) twitch_title: String,
+    pub(super) twitch_game_id: String,
+    pub(super) twitch_game_name: String,
+    pub(super) twitch_category_query: String,
+    pub(super) twitch_category_results: Vec<CategoryItem>,
+    pub(super) twitch_tags_input: String,
+    pub(super) twitch_lang: String,
+    pub(super) twitch_viewer_count: Option<u64>,
+    pub(super) last_viewer_poll: Instant,
 }
 
 impl NulKastApp {
@@ -137,375 +138,6 @@ impl NulKastApp {
         app
     }
 
-    fn is_twitch_signed_in(&self) -> bool {
-        !self.cfg.twitch_access_token.is_empty() && !self.cfg.twitch_user_id.is_empty()
-    }
-
-    fn apply_channel_info(&mut self, info: ChannelInfo) {
-        self.twitch_title = info.title;
-        self.twitch_game_id = info.game_id;
-        self.twitch_game_name = info.game_name.clone();
-        self.twitch_category_query = info.game_name;
-        self.twitch_tags_input = info.tags.join(", ");
-        if !info.broadcaster_language.is_empty() {
-            self.twitch_lang = info.broadcaster_language;
-        }
-    }
-
-    fn poll_twitch_events(&mut self, ctx: &egui::Context) {
-        while let Ok(ev) = self.twitch_rx.try_recv() {
-            match ev {
-                TwitchUiEvent::DeviceCodeReady {
-                    user_code,
-                    verification_uri,
-                } => {
-                    self.twitch_auth_code = Some((user_code, verification_uri.clone()));
-                    self.twitch_status = "Waiting for authorization in browser...".to_string();
-                    if !self.twitch_opened_browser {
-                        self.twitch_opened_browser = true;
-                        ctx.open_url(egui::OpenUrl::new_tab(verification_uri));
-                    }
-                }
-                TwitchUiEvent::SignedIn {
-                    access_token,
-                    refresh_token,
-                    user_id,
-                    login,
-                    channel,
-                    stream_key,
-                } => {
-                    self.cfg.twitch_access_token = access_token;
-                    self.cfg.twitch_refresh_token = refresh_token;
-                    self.cfg.twitch_user_id = user_id;
-                    self.cfg.twitch_login = login.clone();
-                    if let Some(sk) = stream_key {
-                        if self.cfg.stream_key.trim().is_empty() && !sk.is_empty() {
-                            self.cfg.stream_key = sk;
-                        }
-                    }
-                    let _ = self.cfg.save();
-                    self.apply_channel_info(channel);
-                    self.twitch_auth_code = None;
-                    self.twitch_opened_browser = false;
-                    self.twitch_busy = false;
-                    self.twitch_status = format!("Signed in as @{login}");
-                }
-                TwitchUiEvent::TokensRefreshed {
-                    access_token,
-                    refresh_token,
-                } => {
-                    self.cfg.twitch_access_token = access_token;
-                    self.cfg.twitch_refresh_token = refresh_token;
-                    let _ = self.cfg.save();
-                }
-                TwitchUiEvent::ChannelLoaded(info) => {
-                    self.apply_channel_info(info);
-                    self.twitch_busy = false;
-                    self.twitch_status = "Channel info loaded".to_string();
-                }
-                TwitchUiEvent::ChannelUpdated(msg) => {
-                    self.twitch_busy = false;
-                    self.twitch_status = msg;
-                }
-                TwitchUiEvent::CategoriesFound(items) => {
-                    self.twitch_busy = false;
-                    self.twitch_status = if items.is_empty() {
-                        "No categories found".to_string()
-                    } else {
-                        format!("Found {} categories — click one below", items.len())
-                    };
-                    self.twitch_category_results = items;
-                }
-                TwitchUiEvent::StreamKeySynced(sk) => {
-                    self.cfg.stream_key = sk;
-                    let _ = self.cfg.save();
-                    self.twitch_busy = false;
-                    self.twitch_status = "Stream key synced & DPAPI-encrypted".to_string();
-                }
-                TwitchUiEvent::LiveViewerCount(vc) => {
-                    self.twitch_viewer_count = vc;
-                }
-                TwitchUiEvent::MarkerCreated => {
-                    self.twitch_busy = false;
-                    self.twitch_status = "VOD stream marker created".to_string();
-                }
-                TwitchUiEvent::Error(e) => {
-                    self.twitch_busy = false;
-                    self.twitch_auth_code = None;
-                    self.twitch_opened_browser = false;
-                    self.twitch_status = format!("Twitch error: {e}");
-                    tracing::warn!("Twitch API error: {e}");
-                }
-            }
-        }
-    }
-
-    fn spawn_device_sign_in(&mut self) {
-        if self.twitch_busy {
-            return;
-        }
-        self.twitch_busy = true;
-        self.twitch_opened_browser = false;
-        self.twitch_status = "Requesting Twitch sign-in code...".to_string();
-        let tx = self.twitch_tx.clone();
-        let client_id = self.cfg.twitch_client_id.clone();
-
-        thread::spawn(move || {
-            let start = match twitch::start_device_auth(&client_id) {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = tx.send(TwitchUiEvent::Error(format!("{e:#}")));
-                    return;
-                }
-            };
-            let _ = tx.send(TwitchUiEvent::DeviceCodeReady {
-                user_code: start.user_code.clone(),
-                verification_uri: start.verification_uri.clone(),
-            });
-
-            let poll_interval = Duration::from_secs(start.interval.max(3));
-            let deadline = Instant::now() + Duration::from_secs(start.expires_in.min(300));
-            let tokens = loop {
-                if Instant::now() >= deadline {
-                    let _ = tx.send(TwitchUiEvent::Error("Sign-in timed out".to_string()));
-                    return;
-                }
-                thread::sleep(poll_interval);
-                match twitch::poll_device_token(&client_id, &start.device_code) {
-                    Ok(Some(t)) => break t,
-                    Ok(None) => continue,
-                    Err(e) => {
-                        let _ = tx.send(TwitchUiEvent::Error(format!("{e:#}")));
-                        return;
-                    }
-                }
-            };
-
-            let mut client = match TwitchClient::new(
-                client_id,
-                tokens.access_token.clone(),
-                tokens.refresh_token.clone(),
-            ) {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = tx.send(TwitchUiEvent::Error(format!("{e:#}")));
-                    return;
-                }
-            };
-            let user = match client.get_current_user() {
-                Ok(u) => u,
-                Err(e) => {
-                    let _ = tx.send(TwitchUiEvent::Error(format!("{e:#}")));
-                    return;
-                }
-            };
-            let channel = client.get_channel_info(&user.id).unwrap_or_default();
-            let stream_key = client.get_stream_key(&user.id).ok();
-            let (at, rt) = client.tokens();
-            let _ = tx.send(TwitchUiEvent::SignedIn {
-                access_token: at.to_string(),
-                refresh_token: rt.to_string(),
-                user_id: user.id,
-                login: user.login,
-                channel,
-                stream_key,
-            });
-        });
-    }
-
-    fn spawn_load_channel(&mut self) {
-        if self.twitch_busy || !self.is_twitch_signed_in() {
-            return;
-        }
-        self.twitch_busy = true;
-        self.twitch_status = "Loading channel info...".to_string();
-        let tx = self.twitch_tx.clone();
-        let client_id = self.cfg.twitch_client_id.clone();
-        let at = self.cfg.twitch_access_token.clone();
-        let rt = self.cfg.twitch_refresh_token.clone();
-        let uid = self.cfg.twitch_user_id.clone();
-
-        thread::spawn(move || {
-            let Ok(mut client) = TwitchClient::new(client_id, at.clone(), rt.clone()) else {
-                let _ = tx.send(TwitchUiEvent::Error("TLS init failed".to_string()));
-                return;
-            };
-            match client.get_channel_info(&uid) {
-                Ok(info) => {
-                    let (nat, nrt) = client.tokens();
-                    if nat != at || nrt != rt {
-                        let _ = tx.send(TwitchUiEvent::TokensRefreshed {
-                            access_token: nat.to_string(),
-                            refresh_token: nrt.to_string(),
-                        });
-                    }
-                    let _ = tx.send(TwitchUiEvent::ChannelLoaded(info));
-                }
-                Err(e) => {
-                    let _ = tx.send(TwitchUiEvent::Error(format!("{e:#}")));
-                }
-            }
-        });
-    }
-
-    fn spawn_update_channel(&mut self) {
-        if self.twitch_busy || !self.is_twitch_signed_in() {
-            return;
-        }
-        self.twitch_busy = true;
-        self.twitch_status = "Updating Twitch channel...".to_string();
-        let tx = self.twitch_tx.clone();
-        let client_id = self.cfg.twitch_client_id.clone();
-        let at = self.cfg.twitch_access_token.clone();
-        let rt = self.cfg.twitch_refresh_token.clone();
-        let uid = self.cfg.twitch_user_id.clone();
-        let title: String = self.twitch_title.trim().chars().take(140).collect();
-        let req = ChannelUpdateRequest {
-            title,
-            game_id: self.twitch_game_id.clone(),
-            broadcaster_language: self.twitch_lang.trim().to_ascii_lowercase(),
-            tags: twitch::parse_tags(&self.twitch_tags_input),
-        };
-
-        thread::spawn(move || {
-            let Ok(mut client) = TwitchClient::new(client_id, at.clone(), rt.clone()) else {
-                let _ = tx.send(TwitchUiEvent::Error("TLS init failed".to_string()));
-                return;
-            };
-            match client.update_channel_info(&uid, &req) {
-                Ok(()) => {
-                    let (nat, nrt) = client.tokens();
-                    if nat != at || nrt != rt {
-                        let _ = tx.send(TwitchUiEvent::TokensRefreshed {
-                            access_token: nat.to_string(),
-                            refresh_token: nrt.to_string(),
-                        });
-                    }
-                    let _ = tx.send(TwitchUiEvent::ChannelUpdated(
-                        "Twitch channel updated!".to_string(),
-                    ));
-                }
-                Err(e) => {
-                    let _ = tx.send(TwitchUiEvent::Error(format!("{e:#}")));
-                }
-            }
-        });
-    }
-
-    fn spawn_search_categories(&mut self) {
-        let query = self.twitch_category_query.trim().to_string();
-        if self.twitch_busy || !self.is_twitch_signed_in() || query.is_empty() {
-            return;
-        }
-        self.twitch_busy = true;
-        self.twitch_status = "Searching categories...".to_string();
-        let tx = self.twitch_tx.clone();
-        let client_id = self.cfg.twitch_client_id.clone();
-        let at = self.cfg.twitch_access_token.clone();
-        let rt = self.cfg.twitch_refresh_token.clone();
-
-        thread::spawn(move || {
-            let Ok(mut client) = TwitchClient::new(client_id, at.clone(), rt.clone()) else {
-                let _ = tx.send(TwitchUiEvent::Error("TLS init failed".to_string()));
-                return;
-            };
-            match client.search_categories(&query) {
-                Ok(items) => {
-                    let (nat, nrt) = client.tokens();
-                    if nat != at || nrt != rt {
-                        let _ = tx.send(TwitchUiEvent::TokensRefreshed {
-                            access_token: nat.to_string(),
-                            refresh_token: nrt.to_string(),
-                        });
-                    }
-                    let _ = tx.send(TwitchUiEvent::CategoriesFound(items));
-                }
-                Err(e) => {
-                    let _ = tx.send(TwitchUiEvent::Error(format!("{e:#}")));
-                }
-            }
-        });
-    }
-
-    fn spawn_sync_stream_key(&mut self) {
-        if self.twitch_busy || !self.is_twitch_signed_in() {
-            return;
-        }
-        self.twitch_busy = true;
-        self.twitch_status = "Syncing stream key...".to_string();
-        let tx = self.twitch_tx.clone();
-        let client_id = self.cfg.twitch_client_id.clone();
-        let at = self.cfg.twitch_access_token.clone();
-        let rt = self.cfg.twitch_refresh_token.clone();
-        let uid = self.cfg.twitch_user_id.clone();
-
-        thread::spawn(move || {
-            let Ok(mut client) = TwitchClient::new(client_id, at, rt) else {
-                let _ = tx.send(TwitchUiEvent::Error("TLS init failed".to_string()));
-                return;
-            };
-            match client.get_stream_key(&uid) {
-                Ok(sk) => {
-                    let _ = tx.send(TwitchUiEvent::StreamKeySynced(sk));
-                }
-                Err(e) => {
-                    let _ = tx.send(TwitchUiEvent::Error(format!("{e:#}")));
-                }
-            }
-        });
-    }
-
-    fn spawn_create_marker(&mut self) {
-        if self.twitch_busy || !self.is_twitch_signed_in() {
-            return;
-        }
-        self.twitch_busy = true;
-        self.twitch_status = "Creating VOD marker...".to_string();
-        let tx = self.twitch_tx.clone();
-        let client_id = self.cfg.twitch_client_id.clone();
-        let at = self.cfg.twitch_access_token.clone();
-        let rt = self.cfg.twitch_refresh_token.clone();
-        let uid = self.cfg.twitch_user_id.clone();
-
-        thread::spawn(move || {
-            let Ok(mut client) = TwitchClient::new(client_id, at, rt) else {
-                let _ = tx.send(TwitchUiEvent::Error("TLS init failed".to_string()));
-                return;
-            };
-            match client.create_stream_marker(&uid, "NulKast Marker") {
-                Ok(()) => {
-                    let _ = tx.send(TwitchUiEvent::MarkerCreated);
-                }
-                Err(e) => {
-                    let _ = tx.send(TwitchUiEvent::Error(format!("{e:#}")));
-                }
-            }
-        });
-    }
-
-    fn spawn_poll_viewers(&mut self) {
-        if !self.is_twitch_signed_in() {
-            return;
-        }
-        self.last_viewer_poll = Instant::now();
-        let tx = self.twitch_tx.clone();
-        let client_id = self.cfg.twitch_client_id.clone();
-        let at = self.cfg.twitch_access_token.clone();
-        let rt = self.cfg.twitch_refresh_token.clone();
-        let uid = self.cfg.twitch_user_id.clone();
-
-        thread::spawn(move || {
-            let Ok(mut client) = TwitchClient::new(client_id, at, rt) else {
-                return;
-            };
-            if let Ok(stream_opt) = client.get_live_stream(&uid) {
-                let _ = tx.send(TwitchUiEvent::LiveViewerCount(
-                    stream_opt.map(|s| s.viewer_count),
-                ));
-            }
-        });
-    }
-
     fn refresh_sources(&mut self) {
         let prev_label = self
             .sources
@@ -539,7 +171,6 @@ impl NulKastApp {
                     self.selected_source_idx = 0;
                 }
                 CaptureTarget::Window { .. } => {
-                    // Re-enumerate before capturing so stale/closed HWNDs are refreshed automatically
                     let prev_title = prev
                         .label
                         .rsplit_once(" (PID ")
@@ -559,7 +190,6 @@ impl NulKastApp {
                         let s = &self.sources[idx];
                         start_target = Some((s.target.clone(), s.label.clone()));
                     } else {
-                        // Window not open yet — go live immediately on the Vibing standby screen
                         let wait_target = CaptureTarget::WaitForWindow {
                             title_pattern: prev_title.clone(),
                         };
@@ -632,9 +262,24 @@ impl eframe::App for NulKastApp {
         // Drain background Twitch API events
         self.poll_twitch_events(ctx);
 
-        // Keep telemetry & audio meters smooth at ~20 Hz while running or awaiting Twitch OAuth
-        if self.is_running() || self.twitch_busy || self.twitch_auth_code.is_some() {
+        // Adaptive UI repaint throttling so background OpenGL stays near-idle while gaming
+        if self.twitch_busy || self.twitch_auth_code.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
+        } else if self.is_running() {
+            let (minimized, focused) = ctx.input(|i| {
+                (
+                    i.viewport().minimized.unwrap_or(false),
+                    i.focused,
+                )
+            });
+            let interval_ms = if minimized {
+                500
+            } else if !focused {
+                200
+            } else {
+                66
+            };
+            ctx.request_repaint_after(Duration::from_millis(interval_ms));
         }
 
         // Poll Twitch viewer count every 30s while live
@@ -734,12 +379,18 @@ impl eframe::App for NulKastApp {
                     let h = up / 3600;
                     let m = (up % 3600) / 60;
                     let s = up % 60;
+                    let cur_bps = self.stats.bitrate_kbps();
+                    let tgt_bps = self.stats.target_bitrate_kbps();
                     ui.horizontal(|ui| {
                         ui.label(format!("Time: {h:02}:{m:02}:{s:02}"));
                         ui.separator();
                         ui.label(format!("FPS: {:.1}", self.stats.fps()));
                         ui.separator();
-                        ui.label(format!("Bitrate: {} kbps", self.stats.bitrate_kbps()));
+                        if tgt_bps > 0 && tgt_bps < self.cfg.video_bitrate_kbps {
+                            ui.label(format!("Bitrate: {cur_bps} / {tgt_bps} kbps"));
+                        } else {
+                            ui.label(format!("Bitrate: {cur_bps} kbps"));
+                        }
                         ui.separator();
                         ui.label(format!("Encode: {:.1} ms", self.stats.encode_ms()));
                         ui.separator();
@@ -925,7 +576,9 @@ impl eframe::App for NulKastApp {
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.cfg.ingest_url)
                                     .desired_width(380.0)
-                                    .hint_text("rtmps://ingest.global-contribute.live-video.net:443/app"),
+                                    .hint_text(
+                                        "rtmps://ingest.global-contribute.live-video.net:443/app",
+                                    ),
                             );
                         });
 
@@ -986,179 +639,13 @@ impl eframe::App for NulKastApp {
                 ui.add_space(8.0);
 
                 // 4. Twitch Channel Card (always editable, even while live!)
-                section_card(ui, "4. Twitch Channel (Title, Category, Tags)", |ui| {
-                    if !self.is_twitch_signed_in() {
-                        ui.horizontal(|ui| {
-                            let btn = egui::Button::new(
-                                RichText::new("Sign in with Twitch")
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(Color32::from_rgb(145, 70, 255));
-                            if ui.add_enabled(!self.twitch_busy, btn).clicked() {
-                                self.spawn_device_sign_in();
-                            }
-                            if let Some((ref code, ref uri)) = self.twitch_auth_code {
-                                ui.label(
-                                    RichText::new(format!("Code: {code}"))
-                                        .strong()
-                                        .color(Color32::from_rgb(200, 160, 255)),
-                                );
-                                if ui.button("Copy Code").clicked() {
-                                    ctx.copy_text(code.clone());
-                                }
-                                if ui.button("Open Page").clicked() {
-                                    ctx.open_url(egui::OpenUrl::new_tab(uri.clone()));
-                                }
-                            }
-                        });
-                    } else {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("Signed in as @{}", self.cfg.twitch_login))
-                                    .strong()
-                                    .color(Color32::from_rgb(169, 112, 255)),
-                            );
-                            if ui
-                                .add_enabled(!self.twitch_busy, egui::Button::new("Refresh"))
-                                .clicked()
-                            {
-                                self.spawn_load_channel();
-                            }
-                            if ui
-                                .add_enabled(
-                                    !self.twitch_busy,
-                                    egui::Button::new("Sync Stream Key"),
-                                )
-                                .clicked()
-                            {
-                                self.spawn_sync_stream_key();
-                            }
-                            if ui.button("Sign Out").clicked() {
-                                self.cfg.twitch_access_token.clear();
-                                self.cfg.twitch_refresh_token.clear();
-                                self.cfg.twitch_user_id.clear();
-                                self.cfg.twitch_login.clear();
-                                self.twitch_viewer_count = None;
-                                self.twitch_category_results.clear();
-                                self.twitch_status = "Signed out".to_string();
-                                let _ = self.cfg.save();
-                            }
-                        });
-
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label("Title:    ");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.twitch_title)
-                                    .desired_width(410.0)
-                                    .char_limit(140)
-                                    .hint_text("Stream title..."),
-                            );
-                            ui.label(
-                                RichText::new(format!("{}/140", self.twitch_title.chars().count()))
-                                    .size(11.0)
-                                    .color(Color32::from_rgb(165, 172, 188)),
-                            );
-                        });
-
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label("Category: ");
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.twitch_category_query)
-                                    .desired_width(340.0)
-                                    .hint_text("Search game or category..."),
-                            );
-                            let enter = resp.lost_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if (ui
-                                .add_enabled(!self.twitch_busy, egui::Button::new("Search"))
-                                .clicked()
-                                || enter)
-                                && !self.twitch_category_query.trim().is_empty()
-                            {
-                                self.spawn_search_categories();
-                            }
-                            if !self.twitch_game_name.is_empty() {
-                                ui.label(
-                                    RichText::new(format!("Active: {}", self.twitch_game_name))
-                                        .size(11.0)
-                                        .color(Color32::from_rgb(165, 172, 188)),
-                                );
-                            }
-                        });
-
-                        if !self.twitch_category_results.is_empty() {
-                            ui.add_space(2.0);
-                            ui.horizontal_wrapped(|ui| {
-                                let results = self.twitch_category_results.clone();
-                                for cat in results {
-                                    if ui.small_button(&cat.name).clicked() {
-                                        self.twitch_game_id = cat.id;
-                                        self.twitch_game_name = cat.name.clone();
-                                        self.twitch_category_query = cat.name;
-                                        self.twitch_category_results.clear();
-                                    }
-                                }
-                            });
-                        }
-
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label("Tags:     ");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.twitch_tags_input)
-                                    .desired_width(340.0)
-                                    .hint_text("gaming, scifi, english"),
-                            );
-                            ui.label("Lang:");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.twitch_lang)
-                                    .desired_width(40.0)
-                                    .char_limit(5),
-                            );
-                        });
-
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            let upd_btn = egui::Button::new(
-                                RichText::new("Update Twitch Channel")
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(Color32::from_rgb(145, 70, 255));
-                            if ui.add_enabled(!self.twitch_busy, upd_btn).clicked() {
-                                self.spawn_update_channel();
-                            }
-                            let is_live = state == StreamState::Live;
-                            if ui
-                                .add_enabled(
-                                    is_live && !self.twitch_busy,
-                                    egui::Button::new("Add VOD Marker"),
-                                )
-                                .clicked()
-                            {
-                                self.spawn_create_marker();
-                            }
-                        });
-                    }
-
-                    if !self.twitch_status.is_empty() {
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(&self.twitch_status)
-                                .size(11.5)
-                                .color(Color32::from_rgb(185, 192, 206)),
-                        );
-                    }
-                });
+                self.draw_twitch_channel_card(ctx, ui, state);
             });
         });
     }
 }
 
-fn section_card(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn section_card(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::NONE
         .fill(Color32::from_rgb(28, 30, 36))
         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(52, 56, 66)))
@@ -1179,7 +666,8 @@ fn section_card(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)
 
 fn draw_db_meter(ui: &mut egui::Ui, db: f32) {
     let norm = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), egui::Sense::hover());
+    let (rect, _) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), egui::Sense::hover());
     let painter = ui.painter();
     painter.rect_filled(rect, 3.0, Color32::from_rgb(18, 20, 24));
 

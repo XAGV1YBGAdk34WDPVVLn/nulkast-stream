@@ -65,6 +65,7 @@ pub struct WgcGpuCapture {
     nv12_output_views: Vec<ID3D11VideoProcessorOutputView>,
     nv12_ring_idx: usize,
     standby_tex: ID3D11Texture2D,
+    input_view_cache: Vec<(usize, ID3D11VideoProcessorInputView)>,
 
     _item: Option<GraphicsCaptureItem>,
     frame_pool: Option<Direct3D11CaptureFramePool>,
@@ -102,100 +103,7 @@ impl WgcGpuCapture {
         let winrt_device: IDirect3DDevice = inspectable.cast()?;
 
         let (item_opt, frame_pool_opt, session_opt, closed, attached_hwnd, src_w, src_h, last_src_size) =
-            match target {
-                CaptureTarget::WaitForWindow { .. } => {
-                    let sw = crate::standby::STANDBY_WIDTH;
-                    let sh = crate::standby::STANDBY_HEIGHT;
-                    (
-                        None,
-                        None,
-                        None,
-                        Arc::new(AtomicBool::new(false)),
-                        None,
-                        sw,
-                        sh,
-                        (sw as i32, sh as i32),
-                    )
-                }
-                CaptureTarget::Window { hwnd, .. } => {
-                    let interop =
-                        windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
-                            .context("Failed to get IGraphicsCaptureItemInterop factory")?;
-                    let item: GraphicsCaptureItem = unsafe {
-                        interop
-                            .CreateForWindow(HWND(*hwnd as *mut _))
-                            .context("Failed to create WGC capture item for window (is it minimized or closed? Restore it or click Refresh)")?
-                    };
-                    let closed = Arc::new(AtomicBool::new(false));
-                    let closed_flag = closed.clone();
-                    let _ = item.Closed(&TypedEventHandler::new(move |_, _| {
-                        closed_flag.store(true, Ordering::Relaxed);
-                        Ok(())
-                    }));
-                    let size = item.Size()?;
-                    let sw = size.Width.max(16) as u32;
-                    let sh = size.Height.max(16) as u32;
-                    let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-                        &winrt_device,
-                        DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                        3,
-                        size,
-                    )
-                    .context("Failed to create WGC Direct3D11CaptureFramePool")?;
-                    let session = frame_pool.CreateCaptureSession(&item)?;
-                    let _ = session.SetIsBorderRequired(false);
-                    session.StartCapture()?;
-                    (
-                        Some(item),
-                        Some(frame_pool),
-                        Some(session),
-                        closed,
-                        Some(*hwnd),
-                        sw,
-                        sh,
-                        (size.Width, size.Height),
-                    )
-                }
-                CaptureTarget::Monitor { hmonitor } => {
-                    let interop =
-                        windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
-                            .context("Failed to get IGraphicsCaptureItemInterop factory")?;
-                    let item: GraphicsCaptureItem = unsafe {
-                        interop
-                            .CreateForMonitor(HMONITOR(*hmonitor as *mut _))
-                            .context("Failed to create WGC capture item for monitor")?
-                    };
-                    let closed = Arc::new(AtomicBool::new(false));
-                    let closed_flag = closed.clone();
-                    let _ = item.Closed(&TypedEventHandler::new(move |_, _| {
-                        closed_flag.store(true, Ordering::Relaxed);
-                        Ok(())
-                    }));
-                    let size = item.Size()?;
-                    let sw = size.Width.max(16) as u32;
-                    let sh = size.Height.max(16) as u32;
-                    let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-                        &winrt_device,
-                        DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                        3,
-                        size,
-                    )
-                    .context("Failed to create WGC Direct3D11CaptureFramePool")?;
-                    let session = frame_pool.CreateCaptureSession(&item)?;
-                    let _ = session.SetIsBorderRequired(false);
-                    session.StartCapture()?;
-                    (
-                        Some(item),
-                        Some(frame_pool),
-                        Some(session),
-                        closed,
-                        None,
-                        sw,
-                        sh,
-                        (size.Width, size.Height),
-                    )
-                }
-            };
+            open_capture_target(&winrt_device, target)?;
 
         let standby_desc = D3D11_TEXTURE2D_DESC {
             Width: crate::standby::STANDBY_WIDTH,
@@ -287,6 +195,7 @@ impl WgcGpuCapture {
             nv12_output_views,
             nv12_ring_idx: 0,
             standby_tex,
+            input_view_cache: Vec::with_capacity(6),
             _item: item_opt,
             frame_pool: frame_pool_opt,
             _session: session_opt,
@@ -339,6 +248,7 @@ impl WgcGpuCapture {
         let pool = self.frame_pool.take();
         let item = self._item.take();
         let prev_frame = self.prev_wgc_frame.take();
+        self.input_view_cache.clear();
         self.attached_hwnd = None;
         self.closed.store(false, Ordering::Relaxed);
         if session.is_some() || pool.is_some() || item.is_some() || prev_frame.is_some() {
@@ -381,6 +291,7 @@ impl WgcGpuCapture {
         self.video_enum = ve;
         self.video_processor = vp;
         self.nv12_output_views = new_views;
+        self.input_view_cache.clear();
         self.last_src_size = key;
         Ok(())
     }
@@ -388,6 +299,76 @@ impl WgcGpuCapture {
     pub fn current_nv12_texture(&self) -> Option<&ID3D11Texture2D> {
         self.has_frame
             .then(|| &self.nv12_textures[self.nv12_ring_idx])
+    }
+
+    /// Blit a BGRA8 GPU texture into the next NV12 ring slot using a pointer-keyed
+    /// `ID3D11VideoProcessorInputView` cache (0 steady-state COM allocations/sec).
+    fn blt_to_next_nv12(
+        &mut self,
+        src_tex: &ID3D11Texture2D,
+        label: &'static str,
+    ) -> Result<&ID3D11Texture2D> {
+        let key = src_tex.as_raw() as usize;
+        let in_view = if let Some((_, cached)) =
+            self.input_view_cache.iter().find(|(k, _)| *k == key)
+        {
+            cached.clone()
+        } else {
+            let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: 0,
+                    },
+                },
+            };
+            let mut in_view_opt: Option<ID3D11VideoProcessorInputView> = None;
+            unsafe {
+                self.video_device
+                    .CreateVideoProcessorInputView(
+                        src_tex,
+                        &self.video_enum,
+                        &in_view_desc,
+                        Some(&mut in_view_opt),
+                    )
+                    .with_context(|| format!("CreateVideoProcessorInputView({label}) failed"))?;
+            }
+            let view =
+                in_view_opt.ok_or_else(|| anyhow!("VideoProcessorInputView({label}) was null"))?;
+            if self.input_view_cache.len() >= 8 {
+                self.input_view_cache.clear();
+            }
+            self.input_view_cache.push((key, view.clone()));
+            view
+        };
+
+        let next_idx = (self.nv12_ring_idx + 1) % self.nv12_textures.len();
+        let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            pInputSurface: std::mem::ManuallyDrop::new(Some(in_view)),
+            ..Default::default()
+        };
+        let blt_res = unsafe {
+            self.video_context.VideoProcessorBlt(
+                &self.video_processor,
+                &self.nv12_output_views[next_idx],
+                0,
+                std::slice::from_ref(&stream),
+            )
+        };
+        unsafe {
+            let _ = std::mem::ManuallyDrop::take(&mut stream.pInputSurface);
+        }
+        blt_res.with_context(|| format!("VideoProcessorBlt({label}) failed"))?;
+        unsafe {
+            self.d3d_context.Flush();
+        }
+        self.nv12_ring_idx = next_idx;
+        self.last_frame_at = Instant::now();
+        self.has_frame = true;
+        Ok(&self.nv12_textures[self.nv12_ring_idx])
     }
 
     /// Upload a CPU-rendered BGRA8 standby frame and convert it on the GPU into the NV12 ring.
@@ -408,111 +389,24 @@ impl WgcGpuCapture {
                 0,
             );
         }
-
-        let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-            FourCC: 0,
-            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                Texture2D: D3D11_TEX2D_VPIV {
-                    MipSlice: 0,
-                    ArraySlice: 0,
-                },
-            },
-        };
-        let mut in_view_opt: Option<ID3D11VideoProcessorInputView> = None;
-        unsafe {
-            self.video_device
-                .CreateVideoProcessorInputView(
-                    &self.standby_tex,
-                    &self.video_enum,
-                    &in_view_desc,
-                    Some(&mut in_view_opt),
-                )
-                .context("CreateVideoProcessorInputView(standby) failed")?;
-        }
-        if let Some(in_view) = in_view_opt {
-            let next_idx = (self.nv12_ring_idx + 1) % self.nv12_textures.len();
-            let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
-                Enable: true.into(),
-                pInputSurface: std::mem::ManuallyDrop::new(Some(in_view)),
-                ..Default::default()
-            };
-            let blt_res = unsafe {
-                self.video_context.VideoProcessorBlt(
-                    &self.video_processor,
-                    &self.nv12_output_views[next_idx],
-                    0,
-                    std::slice::from_ref(&stream),
-                )
-            };
-            unsafe {
-                let _ = std::mem::ManuallyDrop::take(&mut stream.pInputSurface);
-            }
-            blt_res.context("VideoProcessorBlt(standby) failed")?;
-            unsafe {
-                self.d3d_context.Flush();
-            }
-            self.nv12_ring_idx = next_idx;
-            self.last_frame_at = Instant::now();
-            self.has_frame = true;
-        }
-
-        Ok(&self.nv12_textures[self.nv12_ring_idx])
+        let tex = self.standby_tex.clone();
+        self.blt_to_next_nv12(&tex, "standby")
     }
 
     /// Reattach WGC capture to a restarted window or monitor without dropping the stream.
     pub fn rebind_target(&mut self, target: &CaptureTarget) -> Result<()> {
+        self.detach();
         if matches!(target, CaptureTarget::WaitForWindow { .. }) {
-            self.detach();
             return Ok(());
         }
-        self.detach();
-
-        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
-            .context("Failed to get IGraphicsCaptureItemInterop factory")?;
-        let item: GraphicsCaptureItem = unsafe {
-            match *target {
-                CaptureTarget::Window { hwnd, .. } => interop
-                    .CreateForWindow(HWND(hwnd as *mut _))
-                    .context("Failed to reattach WGC capture item for window")?,
-                CaptureTarget::Monitor { hmonitor } => interop
-                    .CreateForMonitor(HMONITOR(hmonitor as *mut _))
-                    .context("Failed to reattach WGC capture item for monitor")?,
-                CaptureTarget::WaitForWindow { .. } => unreachable!(),
-            }
-        };
-
-        let closed_flag = self.closed.clone();
-        let _ = item.Closed(&TypedEventHandler::new(move |_, _| {
-            closed_flag.store(true, Ordering::Relaxed);
-            Ok(())
-        }));
-
-        let size = item.Size()?;
-        let src_w = size.Width.max(16) as u32;
-        let src_h = size.Height.max(16) as u32;
-
-        let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-            &self.winrt_device,
-            DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            3,
-            size,
-        )
-        .context("Failed to create WGC frame pool during rebind")?;
-
-        let session = frame_pool.CreateCaptureSession(&item)?;
-        let _ = session.SetIsBorderRequired(false);
-        session.StartCapture()?;
-
+        let (item_opt, frame_pool_opt, session_opt, closed, attached_hwnd, src_w, src_h, _) =
+            open_capture_target(&self.winrt_device, target)?;
         let _ = self.ensure_video_processor(src_w, src_h);
-
-        self._item = Some(item);
-        self.frame_pool = Some(frame_pool);
-        self._session = Some(session);
-        self.attached_hwnd = match *target {
-            CaptureTarget::Window { hwnd, .. } => Some(hwnd),
-            _ => None,
-        };
+        self._item = item_opt;
+        self.frame_pool = frame_pool_opt;
+        self._session = session_opt;
+        self.closed = closed;
+        self.attached_hwnd = attached_hwnd;
         Ok(())
     }
 
@@ -552,55 +446,7 @@ impl WgcGpuCapture {
             let surface = frame.Surface()?;
             let access: IDirect3DDxgiInterfaceAccess = surface.cast()?;
             let src_tex: ID3D11Texture2D = unsafe { access.GetInterface()? };
-
-            let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                FourCC: 0,
-                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                    Texture2D: D3D11_TEX2D_VPIV {
-                        MipSlice: 0,
-                        ArraySlice: 0,
-                    },
-                },
-            };
-            let mut in_view_opt: Option<ID3D11VideoProcessorInputView> = None;
-            unsafe {
-                self.video_device.CreateVideoProcessorInputView(
-                    &src_tex,
-                    &self.video_enum,
-                    &in_view_desc,
-                    Some(&mut in_view_opt),
-                )?;
-            }
-
-            if let Some(in_view) = in_view_opt {
-                let next_idx = (self.nv12_ring_idx + 1) % self.nv12_textures.len();
-                let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
-                    Enable: true.into(),
-                    pInputSurface: std::mem::ManuallyDrop::new(Some(in_view)),
-                    ..Default::default()
-                };
-                let blt_res = unsafe {
-                    self.video_context.VideoProcessorBlt(
-                        &self.video_processor,
-                        &self.nv12_output_views[next_idx],
-                        0,
-                        std::slice::from_ref(&stream),
-                    )
-                };
-                // CRITICAL: Always drop the ManuallyDrop<Option<ID3D11VideoProcessorInputView>>
-                // so the COM refcount is released every frame (prevents VRAM leak!).
-                unsafe {
-                    let _ = std::mem::ManuallyDrop::take(&mut stream.pInputSurface);
-                }
-                blt_res?;
-                unsafe {
-                    self.d3d_context.Flush();
-                }
-                self.nv12_ring_idx = next_idx;
-                self.last_frame_at = Instant::now();
-                self.has_frame = true;
-            }
+            let _ = self.blt_to_next_nv12(&src_tex, "wgc")?;
 
             // Keep the current WGC frame alive until the next frame arrives (~16.7ms)
             // so DWM cannot overwrite `src_tex` while VideoProcessorBlt is still reading it.
@@ -621,6 +467,90 @@ impl Drop for WgcGpuCapture {
     fn drop(&mut self) {
         self.detach();
     }
+}
+
+#[allow(clippy::type_complexity)]
+fn open_capture_target(
+    winrt_device: &IDirect3DDevice,
+    target: &CaptureTarget,
+) -> Result<(
+    Option<GraphicsCaptureItem>,
+    Option<Direct3D11CaptureFramePool>,
+    Option<GraphicsCaptureSession>,
+    Arc<AtomicBool>,
+    Option<isize>,
+    u32,
+    u32,
+    (i32, i32),
+)> {
+    if matches!(target, CaptureTarget::WaitForWindow { .. }) {
+        let sw = crate::standby::STANDBY_WIDTH;
+        let sh = crate::standby::STANDBY_HEIGHT;
+        return Ok((
+            None,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            sw,
+            sh,
+            (sw as i32, sh as i32),
+        ));
+    }
+
+    let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+        .context("Failed to get IGraphicsCaptureItemInterop factory")?;
+    let (item, attached_hwnd): (GraphicsCaptureItem, Option<isize>) = unsafe {
+        match *target {
+            CaptureTarget::Window { hwnd, .. } => (
+                interop
+                    .CreateForWindow(HWND(hwnd as *mut _))
+                    .context("Failed to create WGC capture item for window (is it minimized or closed?)")?,
+                Some(hwnd),
+            ),
+            CaptureTarget::Monitor { hmonitor } => (
+                interop
+                    .CreateForMonitor(HMONITOR(hmonitor as *mut _))
+                    .context("Failed to create WGC capture item for monitor")?,
+                None,
+            ),
+            CaptureTarget::WaitForWindow { .. } => unreachable!(),
+        }
+    };
+
+    let closed = Arc::new(AtomicBool::new(false));
+    let closed_flag = closed.clone();
+    let _ = item.Closed(&TypedEventHandler::new(move |_, _| {
+        closed_flag.store(true, Ordering::Relaxed);
+        Ok(())
+    }));
+
+    let size = item.Size()?;
+    let sw = size.Width.max(16) as u32;
+    let sh = size.Height.max(16) as u32;
+
+    let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+        winrt_device,
+        DirectXPixelFormat::B8G8R8A8UIntNormalized,
+        3,
+        size,
+    )
+    .context("Failed to create WGC Direct3D11CaptureFramePool")?;
+
+    let session = frame_pool.CreateCaptureSession(&item)?;
+    let _ = session.SetIsBorderRequired(false);
+    session.StartCapture()?;
+
+    Ok((
+        Some(item),
+        Some(frame_pool),
+        Some(session),
+        closed,
+        attached_hwnd,
+        sw,
+        sh,
+        (size.Width, size.Height),
+    ))
 }
 
 fn utf16_cstr_to_string(buf: &[u16]) -> String {

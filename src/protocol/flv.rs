@@ -3,17 +3,25 @@
 
 /// Split an H.264 Annex-B byte stream (`00 00 01` or `00 00 00 01` start codes)
 /// into individual raw NAL units (without start codes).
+/// Jumps directly between `0x00` bytes for fast scanning of large IDR frames.
 pub fn split_annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
-    let mut nalus = Vec::new();
+    let mut nalus = Vec::with_capacity(4);
     let len = data.len();
     let mut i = 0;
-
     let mut start_opt: Option<usize> = None;
 
-    while i < len {
-        let start_code_len = if i + 3 < len && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1 {
+    while i + 2 < len {
+        let Some(rel) = data[i..len - 2].iter().position(|&b| b == 0) else {
+            break;
+        };
+        let pos = i + rel;
+        let start_code_len = if pos + 3 < len
+            && data[pos + 1] == 0
+            && data[pos + 2] == 0
+            && data[pos + 3] == 1
+        {
             4
-        } else if i + 2 < len && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+        } else if data[pos + 1] == 0 && data[pos + 2] == 1 {
             3
         } else {
             0
@@ -21,14 +29,14 @@ pub fn split_annex_b_nalus(data: &[u8]) -> Vec<&[u8]> {
 
         if start_code_len > 0 {
             if let Some(start) = start_opt {
-                if i > start {
-                    nalus.push(&data[start..i]);
+                if pos > start {
+                    nalus.push(&data[start..pos]);
                 }
             }
-            i += start_code_len;
+            i = pos + start_code_len;
             start_opt = Some(i);
         } else {
-            i += 1;
+            i = pos + 1;
         }
     }
 
@@ -105,13 +113,21 @@ pub fn build_avc_sequence_header(sps: &[u8], pps: &[u8]) -> Option<Vec<u8>> {
 
 /// Convert an Annex-B encoded H.264 access unit into an FLV AVC NALU tag body.
 /// Strips SPS/PPS/AUD NALUs (which belong in the sequence header or aren't needed)
-/// and prefixes each remaining NALU with its 4-byte big-endian length.
+/// and prefixes each remaining NALU with its 4-byte big-endian length in a single pass.
 /// Returns `(flv_tag_body, is_keyframe)`.
 pub fn build_avc_nalu_tag(annex_b: &[u8], cts_ms: i32) -> Option<(Vec<u8>, bool)> {
     let nalus = split_annex_b_nalus(annex_b);
     let mut is_keyframe = false;
-    let mut payload_len = 0usize;
-    let mut filtered: Vec<&[u8]> = Vec::with_capacity(nalus.len());
+    let mut out = Vec::with_capacity(5 + annex_b.len() + 8);
+    let cts = cts_ms.clamp(-8_388_608, 8_388_607);
+    // Reserve 5-byte FLV VideoTagHeader; frame type byte patched after scan
+    out.extend_from_slice(&[
+        0x27,
+        0x01,
+        ((cts >> 16) & 0xFF) as u8,
+        ((cts >> 8) & 0xFF) as u8,
+        (cts & 0xFF) as u8,
+    ]);
 
     for nalu in nalus {
         if nalu.is_empty() {
@@ -119,40 +135,21 @@ pub fn build_avc_nalu_tag(annex_b: &[u8], cts_ms: i32) -> Option<(Vec<u8>, bool)
         }
         let nal_type = nalu[0] & 0x1F;
         match nal_type {
-            5 => {
-                is_keyframe = true;
-                payload_len += 4 + nalu.len();
-                filtered.push(nalu);
-            }
             // Skip SPS(7), PPS(8), AUD(9) in per-frame NALU payload
-            7 | 8 | 9 => {}
-            _ => {
-                payload_len += 4 + nalu.len();
-                filtered.push(nalu);
-            }
+            7 | 8 | 9 => continue,
+            5 => is_keyframe = true,
+            _ => {}
         }
-    }
-
-    if filtered.is_empty() {
-        return None;
-    }
-
-    let mut out = Vec::with_capacity(5 + payload_len);
-    // FrameType: 1 = keyframe (0x17), 2 = interframe (0x27)
-    out.push(if is_keyframe { 0x17 } else { 0x27 });
-    // AVCPacketType = 1 (AVC NALU)
-    out.push(0x01);
-    // CompositionTime (24-bit signed big-endian)
-    let cts = cts_ms.clamp(-8_388_608, 8_388_607);
-    out.push(((cts >> 16) & 0xFF) as u8);
-    out.push(((cts >> 8) & 0xFF) as u8);
-    out.push((cts & 0xFF) as u8);
-
-    for nalu in filtered {
         out.extend_from_slice(&(nalu.len() as u32).to_be_bytes());
         out.extend_from_slice(nalu);
     }
 
+    if out.len() <= 5 {
+        return None;
+    }
+    if is_keyframe {
+        out[0] = 0x17;
+    }
     Some((out, is_keyframe))
 }
 
@@ -207,6 +204,14 @@ mod tests {
         assert_eq!(nalus[0], &[0x67, 0x64, 0x00, 0x2A]);
         assert_eq!(nalus[1], &[0x68, 0xEE, 0x3C, 0x80]);
         assert_eq!(nalus[2], &[0x65, 0x88, 0x84]);
+
+        // Interior single and double zeros that are NOT start codes must remain intact
+        let interior = [
+            0x00, 0x00, 0x00, 0x01, 0x41, 0x00, 0x00, 0x03, 0x00, 0xFF, 0x00, 0x00,
+        ];
+        let nalus2 = split_annex_b_nalus(&interior);
+        assert_eq!(nalus2.len(), 1);
+        assert_eq!(nalus2[0], &[0x41, 0x00, 0x00, 0x03, 0x00, 0xFF, 0x00, 0x00]);
     }
 
     #[test]

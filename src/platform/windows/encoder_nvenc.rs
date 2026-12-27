@@ -5,8 +5,9 @@
 //! minimal VRAM (~30–40 MB), and dedicated fixed-function NVENC ASIC execution
 //! so 3D games and local LLMs keep 100% of the GPU's CUDA/Tensor Cores.
 
+use super::nvenc_ffi::*;
+use crate::protocol::flv;
 use anyhow::{anyhow, bail, Context, Result};
-use moq_nvenc::sys::nvEncodeAPI::*;
 use std::ffi::c_void;
 use windows::core::{s, w, Interface};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE};
@@ -26,6 +27,7 @@ pub struct NvencD3d11Encoder {
     registered: Vec<(usize, *mut c_void)>,
     init_params: NV_ENC_INITIALIZE_PARAMS,
     encode_config: NV_ENC_CONFIG,
+    scratch: Vec<u8>,
     width: u32,
     height: u32,
     frame_duration_ms: u64,
@@ -137,6 +139,8 @@ impl NvencD3d11Encoder {
                     _NV_ENC_MULTI_PASS::NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
                 encode_config.rcParams.set_enableAQ(1);
                 encode_config.rcParams.set_aqStrength(8);
+                // Smooth IDR keyframe bursts (OBS/FFmpeg streaming standard) so CBR stays locked
+                encode_config.rcParams.lowDelayKeyFrameScale = 2;
                 // Keep zero lookahead / zero temporal AQ to minimize VRAM & shader contention
                 encode_config.rcParams.set_enableTemporalAQ(0);
                 encode_config.rcParams.set_enableLookahead(0);
@@ -201,6 +205,7 @@ impl NvencD3d11Encoder {
                     registered: Vec::with_capacity(4),
                     init_params,
                     encode_config,
+                    scratch: Vec::with_capacity(256 * 1024),
                     width,
                     height,
                     frame_duration_ms: (1000 / fps) as u64,
@@ -300,11 +305,14 @@ impl NvencD3d11Encoder {
         Ok(reg_params.registeredResource)
     }
 
-    pub fn encode_texture(
+    /// Encode a D3D11 NV12 texture directly into FLV AVC NALU tag(s) using a reusable
+    /// internal bitstream scratch buffer (1 heap allocation per frame for the outgoing tag).
+    pub fn encode_into_flv(
         &mut self,
         nv12_texture: &ID3D11Texture2D,
         timestamp_ms: u64,
-    ) -> Result<Vec<(Vec<u8>, u32)>> {
+        out_tags: &mut Vec<(Vec<u8>, u32, bool)>,
+    ) -> Result<()> {
         let registered = self.get_or_register_texture(nv12_texture)?;
         let map_fn = self
             .api
@@ -337,7 +345,7 @@ impl NvencD3d11Encoder {
         }
         let mapped = map_params.mappedResource;
 
-        let result = (|| -> Result<Vec<(Vec<u8>, u32)>> {
+        let result = (|| -> Result<()> {
             let mut pic_params: NV_ENC_PIC_PARAMS =
                 unsafe { std::mem::MaybeUninit::zeroed().assume_init() };
             pic_params.version = NV_ENC_PIC_PARAMS_VER;
@@ -365,27 +373,25 @@ impl NvencD3d11Encoder {
                 bail!("nvEncLockBitstream failed: {st:?}");
             }
 
-            let bytes = if !lock_params.bitstreamBufferPtr.is_null()
-                && lock_params.bitstreamSizeInBytes > 0
-            {
-                unsafe {
+            self.scratch.clear();
+            if !lock_params.bitstreamBufferPtr.is_null() && lock_params.bitstreamSizeInBytes > 0 {
+                let slice = unsafe {
                     std::slice::from_raw_parts(
                         lock_params.bitstreamBufferPtr as *const u8,
                         lock_params.bitstreamSizeInBytes as usize,
                     )
-                    .to_vec()
-                }
-            } else {
-                Vec::new()
-            };
-            let ts = lock_params.outputTimeStamp as u32;
-
-            let _ = unsafe { unlock_fn(self.session, self.bitstream_buf) };
-            if bytes.is_empty() {
-                Ok(Vec::new())
-            } else {
-                Ok(vec![(bytes, ts)])
+                };
+                self.scratch.extend_from_slice(slice);
             }
+            let ts = lock_params.outputTimeStamp as u32;
+            let _ = unsafe { unlock_fn(self.session, self.bitstream_buf) };
+
+            if !self.scratch.is_empty() {
+                if let Some((tag, is_keyframe)) = flv::build_avc_nalu_tag(&self.scratch, 0) {
+                    out_tags.push((tag, ts, is_keyframe));
+                }
+            }
+            Ok(())
         })();
 
         // Always unmap input resource even on encode/lock errors

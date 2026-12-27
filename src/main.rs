@@ -6,6 +6,7 @@
 #[allow(non_upper_case_globals)]
 pub static NvOptimusEnablement: u32 = 1;
 
+mod abr;
 mod audio;
 mod config;
 mod pipeline;

@@ -1,4 +1,6 @@
 #[cfg(windows)]
+use crate::abr::DynamicBitrateController;
+#[cfg(windows)]
 use crate::config::AudioCaptureMode;
 use crate::config::AppConfig;
 use crate::platform::CaptureTarget;
@@ -27,73 +29,6 @@ enum OutPacket {
         tag: Vec<u8>,
         ts_ms: u32,
     },
-}
-
-pub struct DynamicBitrateController {
-    min_kbps: u32,
-    max_kbps: u32,
-    current_kbps: u32,
-    clear_secs: u32,
-    cooldown_secs: u32,
-}
-
-impl DynamicBitrateController {
-    pub fn new(max_kbps: u32) -> Self {
-        let min_kbps = 1200.min(max_kbps);
-        Self {
-            min_kbps,
-            max_kbps,
-            current_kbps: max_kbps,
-            clear_secs: 0,
-            cooldown_secs: 0,
-        }
-    }
-
-    pub fn current_kbps(&self) -> u32 {
-        self.current_kbps
-    }
-
-    /// AIMD congestion control called once per second.
-    /// Returns `Some(new_kbps)` when the encoder bitrate should be reconfigured.
-    pub fn tick_1s(&mut self, q_depth: usize, q_cap: usize) -> Option<u32> {
-        if self.cooldown_secs > 0 {
-            self.cooldown_secs -= 1;
-            return None;
-        }
-        let fill = q_depth as f32 / q_cap.max(1) as f32;
-        if fill >= 0.45 {
-            self.clear_secs = 0;
-            let raw = (self.current_kbps as f32 * 0.70).round() as u32;
-            let rounded = ((raw + 25) / 50) * 50;
-            let new_kbps = rounded.max(self.min_kbps);
-            if new_kbps != self.current_kbps {
-                self.current_kbps = new_kbps;
-                self.cooldown_secs = 2;
-                return Some(new_kbps);
-            }
-        } else if fill >= 0.20 {
-            self.clear_secs = 0;
-            let raw = (self.current_kbps as f32 * 0.85).round() as u32;
-            let rounded = ((raw + 25) / 50) * 50;
-            let new_kbps = rounded.max(self.min_kbps);
-            if new_kbps != self.current_kbps {
-                self.current_kbps = new_kbps;
-                self.cooldown_secs = 2;
-                return Some(new_kbps);
-            }
-        } else if fill <= 0.05 {
-            self.clear_secs += 1;
-            if self.clear_secs >= 5 && self.current_kbps < self.max_kbps {
-                let new_kbps = (self.current_kbps + 250).min(self.max_kbps);
-                self.current_kbps = new_kbps;
-                self.clear_secs = 2;
-                return Some(new_kbps);
-            }
-        } else {
-            self.clear_secs = 0;
-        }
-        None
-    }
 }
 
 pub struct StreamPipeline {
@@ -528,56 +463,11 @@ fn run_windows_video_loop(
     stats: Arc<StreamStats>,
 ) -> anyhow::Result<()> {
     use crate::platform::windows::capture_wgc::WgcGpuCapture;
-    use crate::platform::windows::encoder_h264::HardwareH264Encoder;
-    use crate::platform::windows::encoder_nvenc::NvencD3d11Encoder;
-    use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
+    use crate::platform::windows::encoder::VideoEncoder;
     use windows::Win32::Media::MediaFoundation::{
         MFShutdown, MFStartup, MFSTARTUP_NOSOCKET, MF_VERSION,
     };
     use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
-
-    enum ActiveEncoder {
-        Nvenc(NvencD3d11Encoder),
-        Mft(HardwareH264Encoder),
-    }
-
-    impl ActiveEncoder {
-        fn friendly_name(&self) -> &str {
-            match self {
-                ActiveEncoder::Nvenc(e) => &e.friendly_name,
-                ActiveEncoder::Mft(e) => &e.friendly_name,
-            }
-        }
-        fn sequence_header_annex_b(&self) -> Option<Vec<u8>> {
-            match self {
-                ActiveEncoder::Nvenc(e) => e.sequence_header_annex_b(),
-                ActiveEncoder::Mft(e) => e.sequence_header_annex_b(),
-            }
-        }
-        fn encode_texture(
-            &mut self,
-            tex: &ID3D11Texture2D,
-            ts_ms: u64,
-            stop: &AtomicBool,
-        ) -> anyhow::Result<Vec<(Vec<u8>, u32)>> {
-            match self {
-                ActiveEncoder::Nvenc(e) => e.encode_texture(tex, ts_ms),
-                ActiveEncoder::Mft(e) => e.encode_texture(tex, ts_ms, stop),
-            }
-        }
-        fn is_mft_dxgi_fatal(&self) -> bool {
-            match self {
-                ActiveEncoder::Mft(e) => e.using_dxgi && e.had_fatal_output_error(),
-                ActiveEncoder::Nvenc(_) => false,
-            }
-        }
-        fn set_bitrate_kbps(&mut self, kbps: u32) -> anyhow::Result<()> {
-            match self {
-                ActiveEncoder::Nvenc(e) => e.set_bitrate_kbps(kbps),
-                ActiveEncoder::Mft(e) => e.set_bitrate_kbps(kbps),
-            }
-        }
-    }
 
     unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
@@ -590,53 +480,32 @@ fn run_windows_video_loop(
 
     let result = (|| -> anyhow::Result<()> {
         let mut capture = WgcGpuCapture::new(&target, width, height, fps)?;
+        let d3d_device = capture.d3d_device.clone();
+        let d3d_context = capture.d3d_context.clone();
         tracing::info!("WGC capture initialized ({width}x{height} @ {fps}fps)");
-        let mut encoder = match NvencD3d11Encoder::new(
-            &capture.d3d_device,
+        let mut encoder = VideoEncoder::new(
+            &d3d_device,
+            &d3d_context,
             width,
             height,
             fps,
             cfg.video_bitrate_kbps,
-        ) {
-            Ok(nv) => ActiveEncoder::Nvenc(nv),
-            Err(e) => {
-                tracing::warn!(
-                    "Native NVENC D3D11 init failed ({e:#}); falling back to Media Foundation MFT"
-                );
-                ActiveEncoder::Mft(HardwareH264Encoder::new(
-                    &capture.d3d_device,
-                    &capture.d3d_context,
-                    width,
-                    height,
-                    fps,
-                    cfg.video_bitrate_kbps,
-                    true,
-                )?)
-            }
-        };
+        )?;
         tracing::info!("Hardware encoder initialized: {}", encoder.friendly_name());
         stats.set_encoder_name(encoder.friendly_name());
+        stats.set_target_bitrate_kbps(cfg.video_bitrate_kbps);
 
         let mut next_tick = Instant::now();
         let mut sent_sps_pps = false;
-        let mut switched_to_staging = false;
         let mut drop_until_keyframe = false;
         let mut captured_frames: u64 = 0;
         let mut encoded_packets: u64 = 0;
         let mut keyframes: u64 = 0;
+        let mut flv_tags: Vec<(Vec<u8>, u32, bool)> = Vec::with_capacity(4);
 
-        if let Some(seq_blob) = encoder.sequence_header_annex_b() {
-            if let Some((sps, pps)) = flv::extract_sps_pps(&seq_blob) {
-                if let Some(hdr) = flv::build_avc_sequence_header(&sps, &pps) {
-                    tracing::info!(
-                        "Extracted SPS/PPS from MF_MT_MPEG_SEQUENCE_HEADER (sps={}B, pps={}B)",
-                        sps.len(),
-                        pps.len()
-                    );
-                    let _ = tx.send(OutPacket::VideoSeqHeader(hdr));
-                    sent_sps_pps = true;
-                }
-            }
+        if let Some(hdr) = encoder.avc_sequence_header() {
+            let _ = tx.send(OutPacket::VideoSeqHeader(hdr));
+            sent_sps_pps = true;
         }
 
         let target_title = match &target {
@@ -756,33 +625,22 @@ fn run_windows_video_loop(
             captured_frames += 1;
 
             let ts_ms = session_epoch.elapsed().as_millis() as u64;
-            let encoded = encoder.encode_texture(nv12_tex, ts_ms, &stop)?;
-
-            if !switched_to_staging && encoder.is_mft_dxgi_fatal() {
-                switched_to_staging = true;
-                tracing::warn!(
-                    "DXGI zero-copy encode failed with 0x8000FFFF; switching to staging NV12 buffer"
-                );
-                encoder = ActiveEncoder::Mft(HardwareH264Encoder::new(
-                    &capture.d3d_device,
-                    &capture.d3d_context,
-                    width,
-                    height,
-                    fps,
-                    cfg.video_bitrate_kbps,
-                    false,
-                )?);
-                tracing::info!("Fallback encoder initialized: {}", encoder.friendly_name());
+            if let Some(new_hdr) = encoder.encode_to_flv(
+                &d3d_device,
+                &d3d_context,
+                nv12_tex,
+                ts_ms,
+                width,
+                height,
+                fps,
+                abr.current_kbps(),
+                !sent_sps_pps,
+                &stop,
+                &mut flv_tags,
+            )? {
                 stats.set_encoder_name(encoder.friendly_name());
-                if let Some(seq_blob) = encoder.sequence_header_annex_b() {
-                    if let Some((sps, pps)) = flv::extract_sps_pps(&seq_blob) {
-                        if let Some(hdr) = flv::build_avc_sequence_header(&sps, &pps) {
-                            let _ = tx.send(OutPacket::VideoSeqHeader(hdr));
-                            sent_sps_pps = true;
-                        }
-                    }
-                }
-                continue;
+                let _ = tx.send(OutPacket::VideoSeqHeader(new_hdr));
+                sent_sps_pps = true;
             }
 
             let encode_ms = t0.elapsed().as_secs_f32() * 1000.0;
@@ -793,70 +651,54 @@ fn run_windows_video_loop(
             }
             enc_count += 1;
 
-            for (annex_b, pkt_ts_ms) in encoded {
+            for (tag, pkt_ts_ms, is_keyframe) in flv_tags.drain(..) {
                 encoded_packets += 1;
-                if !sent_sps_pps {
-                    if let Some((sps, pps)) = flv::extract_sps_pps(&annex_b) {
-                        if let Some(hdr) = flv::build_avc_sequence_header(&sps, &pps) {
-                            tracing::info!(
-                                "Extracted SPS/PPS from Annex-B frame (sps={}B, pps={}B)",
-                                sps.len(),
-                                pps.len()
-                            );
-                            let _ = tx.send(OutPacket::VideoSeqHeader(hdr));
-                            sent_sps_pps = true;
-                        }
+                frame_bytes_sum += tag.len() as u64;
+                if is_keyframe {
+                    idr_bytes_sum += tag.len() as u64;
+                    idr_count += 1;
+                    if keyframes == 0 {
+                        tracing::info!("First encoded H.264 IDR keyframe ({}B)", tag.len());
                     }
+                    keyframes += 1;
                 }
-
-                if let Some((tag, is_keyframe)) = flv::build_avc_nalu_tag(&annex_b, 0) {
-                    frame_bytes_sum += tag.len() as u64;
-                    if is_keyframe {
-                        idr_bytes_sum += tag.len() as u64;
-                        idr_count += 1;
-                        if keyframes == 0 {
-                            tracing::info!("First encoded H.264 IDR keyframe ({}B)", tag.len());
-                        }
-                        keyframes += 1;
-                    }
-                    let pkt = OutPacket::VideoFrame {
-                        tag,
-                        ts_ms: pkt_ts_ms,
-                        is_keyframe,
-                    };
-                    if drop_until_keyframe {
-                        if !is_keyframe {
-                            dropped_in_burst += 1;
-                            stats.frames_dropped.fetch_add(1, Ordering::Relaxed);
-                            continue;
-                        }
-                        if tx.try_send(pkt).is_ok() {
-                            tracing::info!(
-                                "Recovered on IDR keyframe after skipping {dropped_in_burst} frames (q_depth={}/240)",
-                                tx.len()
-                            );
-                            drop_until_keyframe = false;
-                            dropped_in_burst = 0;
-                            stats.frames_encoded.fetch_add(1, Ordering::Relaxed);
-                            fps_window_frames += 1;
-                        } else {
-                            dropped_in_burst += 1;
-                            stats.frames_dropped.fetch_add(1, Ordering::Relaxed);
-                        }
-                    } else if tx.try_send(pkt).is_err() {
-                        drop_until_keyframe = true;
-                        drop_events += 1;
-                        dropped_in_burst = 1;
-                        tracing::warn!(
-                            "Packet queue full ({}/240); dropping until next IDR keyframe (bitrate={}kbps)",
-                            tx.len(),
-                            stats.bitrate_kbps()
-                        );
+                let pkt = OutPacket::VideoFrame {
+                    tag,
+                    ts_ms: pkt_ts_ms,
+                    is_keyframe,
+                };
+                if drop_until_keyframe {
+                    if !is_keyframe {
+                        dropped_in_burst += 1;
                         stats.frames_dropped.fetch_add(1, Ordering::Relaxed);
-                    } else {
+                        continue;
+                    }
+                    if tx.try_send(pkt).is_ok() {
+                        tracing::info!(
+                            "Recovered on IDR keyframe after skipping {dropped_in_burst} frames (q_depth={}/240)",
+                            tx.len()
+                        );
+                        drop_until_keyframe = false;
+                        dropped_in_burst = 0;
                         stats.frames_encoded.fetch_add(1, Ordering::Relaxed);
                         fps_window_frames += 1;
+                    } else {
+                        dropped_in_burst += 1;
+                        stats.frames_dropped.fetch_add(1, Ordering::Relaxed);
                     }
+                } else if tx.try_send(pkt).is_err() {
+                    drop_until_keyframe = true;
+                    drop_events += 1;
+                    dropped_in_burst = 1;
+                    tracing::warn!(
+                        "Packet queue full ({}/240); dropping until next IDR keyframe (bitrate={}kbps)",
+                        tx.len(),
+                        stats.bitrate_kbps()
+                    );
+                    stats.frames_dropped.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    stats.frames_encoded.fetch_add(1, Ordering::Relaxed);
+                    fps_window_frames += 1;
                 }
             }
 
@@ -876,6 +718,7 @@ fn run_windows_video_loop(
                 if let Some(new_kbps) = abr.tick_1s(tx.len(), 240) {
                     match encoder.set_bitrate_kbps(new_kbps) {
                         Ok(()) => {
+                            stats.set_target_bitrate_kbps(new_kbps);
                             tracing::info!(
                                 "Adaptive bitrate: {prev_kbps} -> {new_kbps} kbps (q_depth={}/240, measured={}kbps)",
                                 tx.len(),
@@ -1068,42 +911,4 @@ fn run_windows_audio_loop(
         CoUninitialize();
     }
     result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn abr_cuts_on_congestion_and_respects_floor_and_cooldown() {
-        let mut abr = DynamicBitrateController::new(6000);
-        // Heavy congestion (>= 45%): 30% cut -> 4200 kbps
-        assert_eq!(abr.tick_1s(120, 240), Some(4200));
-        // Cooldown suppresses next 2 ticks
-        assert_eq!(abr.tick_1s(200, 240), None);
-        assert_eq!(abr.tick_1s(200, 240), None);
-        // Mild congestion (>= 20%): 15% cut -> 3550 kbps
-        assert_eq!(abr.tick_1s(60, 240), Some(3550));
-        // Drive down to floor (1200 kbps)
-        for _ in 0..30 {
-            let _ = abr.tick_1s(240, 240);
-        }
-        assert_eq!(abr.current_kbps(), 1200);
-    }
-
-    #[test]
-    fn abr_recovers_additively_after_clear_window_up_to_max() {
-        let mut abr = DynamicBitrateController::new(1500);
-        assert_eq!(abr.tick_1s(120, 240), Some(1200));
-        assert_eq!(abr.tick_1s(0, 240), None); // cooldown
-        assert_eq!(abr.tick_1s(0, 240), None); // cooldown
-        for _ in 0..4 {
-            assert_eq!(abr.tick_1s(0, 240), None);
-        }
-        assert_eq!(abr.tick_1s(0, 240), Some(1450));
-        assert_eq!(abr.tick_1s(0, 240), None);
-        assert_eq!(abr.tick_1s(0, 240), None);
-        assert_eq!(abr.tick_1s(0, 240), Some(1500));
-        assert_eq!(abr.tick_1s(0, 240), None);
-    }
 }

@@ -19,6 +19,10 @@ const CLSID_AAC_MFT_ENCODER: GUID = GUID::from_u128(0x93af0c51_2275_45d2_a35b_f2
 
 pub struct WindowsAacEncoder {
     mft: IMFTransform,
+    in_sample: IMFSample,
+    in_buf: IMFMediaBuffer,
+    out_sample: IMFSample,
+    out_buf: IMFMediaBuffer,
     output_buf_size: u32,
 }
 
@@ -68,6 +72,18 @@ impl WindowsAacEncoder {
         let info = unsafe { mft.GetOutputStreamInfo(0)? };
         let output_buf_size = info.cbSize.max(8192);
 
+        // Pre-allocate reusable input/output COM samples & buffers (0 COM allocations/sec in audio loop)
+        let in_sample: IMFSample = unsafe { MFCreateSample()? };
+        let in_buf: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(8192)? };
+        unsafe {
+            in_sample.AddBuffer(&in_buf)?;
+        }
+        let out_sample: IMFSample = unsafe { MFCreateSample()? };
+        let out_buf: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(output_buf_size)? };
+        unsafe {
+            out_sample.AddBuffer(&out_buf)?;
+        }
+
         unsafe {
             let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
             let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
@@ -75,6 +91,10 @@ impl WindowsAacEncoder {
 
         Ok(Self {
             mft,
+            in_sample,
+            in_buf,
+            out_sample,
+            out_buf,
             output_buf_size,
         })
     }
@@ -82,29 +102,34 @@ impl WindowsAacEncoder {
     /// Encode interleaved 16-bit stereo PCM (1024 stereo samples = 2048 i16s) into raw AAC-LC frames.
     pub fn encode_pcm(&mut self, pcm_i16: &[i16], timestamp_ms: u64) -> Result<Vec<(Vec<u8>, u32)>> {
         let byte_len = (pcm_i16.len() * 2) as u32;
-        let sample: IMFSample = unsafe { MFCreateSample()? };
-        let buf: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(byte_len)? };
+        if byte_len > 8192 {
+            let fresh_buf: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(byte_len)? };
+            unsafe {
+                self.in_sample.RemoveAllBuffers()?;
+                self.in_sample.AddBuffer(&fresh_buf)?;
+            }
+            self.in_buf = fresh_buf;
+        }
 
         unsafe {
             let mut dst: *mut u8 = std::ptr::null_mut();
-            buf.Lock(&mut dst, None, None)?;
+            self.in_buf.Lock(&mut dst, None, None)?;
             std::ptr::copy_nonoverlapping(pcm_i16.as_ptr() as *const u8, dst, byte_len as usize);
-            buf.Unlock()?;
-            buf.SetCurrentLength(byte_len)?;
+            self.in_buf.Unlock()?;
+            self.in_buf.SetCurrentLength(byte_len)?;
 
-            sample.AddBuffer(&buf)?;
-            sample.SetSampleTime((timestamp_ms as i64) * 10_000)?;
+            self.in_sample.SetSampleTime((timestamp_ms as i64) * 10_000)?;
             let stereo_samples = (pcm_i16.len() / 2) as i64;
             let duration_100ns = (stereo_samples * 10_000_000) / 48_000;
-            sample.SetSampleDuration(duration_100ns)?;
+            self.in_sample.SetSampleDuration(duration_100ns)?;
         }
 
-        let mut frames = Vec::new();
-        if unsafe { self.mft.ProcessInput(0, &sample, 0) }.is_err() {
+        let mut frames = Vec::with_capacity(2);
+        if unsafe { self.mft.ProcessInput(0, &self.in_sample, 0) }.is_err() {
             self.drain_outputs(&mut frames)?;
             unsafe {
                 self.mft
-                    .ProcessInput(0, &sample, 0)
+                    .ProcessInput(0, &self.in_sample, 0)
                     .context("AAC MFT ProcessInput failed after draining output")?;
             }
         }
@@ -114,16 +139,14 @@ impl WindowsAacEncoder {
     }
 
     fn drain_outputs(&mut self, frames: &mut Vec<(Vec<u8>, u32)>) -> Result<()> {
+        let _ = self.output_buf_size;
         loop {
-            let out_sample: IMFSample = unsafe { MFCreateSample()? };
-            let out_mem: IMFMediaBuffer = unsafe { MFCreateMemoryBuffer(self.output_buf_size)? };
             unsafe {
-                out_sample.AddBuffer(&out_mem)?;
+                let _ = self.out_buf.SetCurrentLength(0);
             }
-
             let mut out_buf = MFT_OUTPUT_DATA_BUFFER {
                 dwStreamID: 0,
-                pSample: std::mem::ManuallyDrop::new(Some(out_sample)),
+                pSample: std::mem::ManuallyDrop::new(Some(self.out_sample.clone())),
                 dwStatus: 0,
                 pEvents: std::mem::ManuallyDrop::new(None),
             };

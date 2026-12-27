@@ -210,27 +210,46 @@ fn capture_inner(
                         .context("IAudioCaptureClient::GetBuffer failed")?;
                 }
 
-                scratch_in.clear();
                 let total_samples = (num_frames as usize) * channels;
-                if (buf_flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null() {
-                    scratch_in.resize(total_samples, 0.0);
-                } else {
-                    let byte_len = total_samples * bytes_per_sample;
-                    let raw = unsafe { std::slice::from_raw_parts(data_ptr, byte_len) };
-                    decode_pcm_bytes(raw, sample_fmt, &mut scratch_in);
-                }
+                let is_silent =
+                    (buf_flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 || data_ptr.is_null();
 
-                unsafe {
-                    let _ = capture_client.ReleaseBuffer(num_frames);
-                }
-
-                if !scratch_in.is_empty() {
-                    scratch_48k.clear();
-                    resample_to_48k_stereo(&scratch_in, channels, sample_rate, &mut scratch_48k);
-                    if !scratch_48k.is_empty() {
-                        let cap = scratch_48k.capacity();
-                        let chunk = std::mem::replace(&mut scratch_48k, Vec::with_capacity(cap));
+                if sample_rate == 48_000 && channels == 2 {
+                    // Fast path (99% of Windows PCs): decode directly into exact-sized 48kHz stereo chunk
+                    let mut chunk = Vec::with_capacity(total_samples);
+                    if is_silent {
+                        chunk.resize(total_samples, 0.0);
+                    } else {
+                        let byte_len = total_samples * bytes_per_sample;
+                        let raw = unsafe { std::slice::from_raw_parts(data_ptr, byte_len) };
+                        decode_pcm_bytes(raw, sample_fmt, &mut chunk);
+                    }
+                    unsafe {
+                        let _ = capture_client.ReleaseBuffer(num_frames);
+                    }
+                    if !chunk.is_empty() {
                         let _ = tx.try_send(chunk);
+                    }
+                } else {
+                    scratch_in.clear();
+                    if is_silent {
+                        scratch_in.resize(total_samples, 0.0);
+                    } else {
+                        let byte_len = total_samples * bytes_per_sample;
+                        let raw = unsafe { std::slice::from_raw_parts(data_ptr, byte_len) };
+                        decode_pcm_bytes(raw, sample_fmt, &mut scratch_in);
+                    }
+
+                    unsafe {
+                        let _ = capture_client.ReleaseBuffer(num_frames);
+                    }
+
+                    if !scratch_in.is_empty() {
+                        scratch_48k.clear();
+                        resample_to_48k_stereo(&scratch_in, channels, sample_rate, &mut scratch_48k);
+                        if !scratch_48k.is_empty() {
+                            let _ = tx.try_send(scratch_48k.clone());
+                        }
                     }
                 }
 

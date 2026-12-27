@@ -8,7 +8,7 @@ description = "Zero-bloat native Windows NVIDIA hardware game streamer for Twitc
 anyhow = "1.0"
 bytes = "1.0"
 crossbeam-channel = "0.5"
-eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow", "x11"] }
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
 native-tls = "0.2"
 parking_lot = "0.12"
 rml_rtmp = "0.8"
@@ -19,8 +19,10 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ureq = { version = "2.12", default-features = false, features = ["native-tls", "json"] }
 
+[target.'cfg(not(windows))'.dependencies]
+eframe = { version = "0.31", default-features = false, features = ["x11"] }
+
 [target.'cfg(windows)'.dependencies]
-moq-nvenc = "0.1.2"
 windows = { version = "0.58", features = [
     "Foundation",
     "Graphics_Capture",

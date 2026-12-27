@@ -42,6 +42,7 @@ pub struct StreamStats {
     fps_x10: AtomicU32,
     encode_ms_x10: AtomicU32,
     bitrate_kbps: AtomicU32,
+    target_bitrate_kbps: AtomicU32,
     game_peak_db_x10: AtomicU32, // stored as (db + 100.0) * 10
     mic_peak_db_x10: AtomicU32,  // stored as (db + 100.0) * 10
 
@@ -72,6 +73,7 @@ impl StreamStats {
             fps_x10: AtomicU32::new(0),
             encode_ms_x10: AtomicU32::new(0),
             bitrate_kbps: AtomicU32::new(0),
+            target_bitrate_kbps: AtomicU32::new(0),
             game_peak_db_x10: AtomicU32::new(0),
             mic_peak_db_x10: AtomicU32::new(0),
             game_volume_x100: AtomicU32::new(100),
@@ -89,6 +91,7 @@ impl StreamStats {
         self.fps_x10.store(0, Ordering::Relaxed);
         self.encode_ms_x10.store(0, Ordering::Relaxed);
         self.bitrate_kbps.store(0, Ordering::Relaxed);
+        self.target_bitrate_kbps.store(0, Ordering::Relaxed);
         *self.started_at.write() = Some(Instant::now());
     }
 
@@ -151,6 +154,14 @@ impl StreamStats {
 
     pub fn bitrate_kbps(&self) -> u32 {
         self.bitrate_kbps.load(Ordering::Relaxed)
+    }
+
+    pub fn set_target_bitrate_kbps(&self, kbps: u32) {
+        self.target_bitrate_kbps.store(kbps, Ordering::Relaxed);
+    }
+
+    pub fn target_bitrate_kbps(&self) -> u32 {
+        self.target_bitrate_kbps.load(Ordering::Relaxed)
     }
 
     pub fn set_game_peak_db(&self, db: f32) {
