@@ -183,6 +183,10 @@ fn capture_inner(
     unsafe {
         audio_client.Start().context("IAudioClient::Start failed")?;
     }
+    tracing::info!(
+        "WASAPI {source:?}: {sample_rate}Hz, {channels}ch, fmt={sample_fmt:?}, fast_48k_stereo={}",
+        sample_rate == 48_000 && channels == 2
+    );
 
     let mut scratch_in: Vec<f32> = Vec::with_capacity(4096);
     let mut scratch_48k: Vec<f32> = Vec::with_capacity(4096);

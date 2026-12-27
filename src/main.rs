@@ -9,6 +9,7 @@ pub static NvOptimusEnablement: u32 = 1;
 mod abr;
 mod audio;
 mod config;
+mod diag;
 mod pipeline;
 mod platform;
 mod protocol;
@@ -28,11 +29,15 @@ fn init_logging() -> std::path::PathBuf {
         if let Some(parent) = log_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+        const MAX_LOG_BYTES: u64 = 8 * 1024 * 1024;
         if let Ok(meta) = std::fs::metadata(&log_path) {
             if meta.len() > MAX_LOG_BYTES {
-                let old_path = log_path.with_extension("log.old");
-                let _ = std::fs::rename(&log_path, old_path);
+                let rot1 = log_path.with_extension("log.1");
+                let rot2 = log_path.with_extension("log.2");
+                if rot1.exists() {
+                    let _ = std::fs::rename(&rot1, &rot2);
+                }
+                let _ = std::fs::rename(&log_path, &rot1);
             }
         }
         std::fs::OpenOptions::new()
@@ -44,15 +49,30 @@ fn init_logging() -> std::path::PathBuf {
     if let Ok(file) = file_opt {
         tracing_subscriber::fmt()
             .with_env_filter(filter)
+            .with_thread_names(true)
             .with_ansi(false)
             .with_writer(std::sync::Mutex::new(file))
             .init();
     } else {
-        tracing_subscriber::fmt().with_env_filter(filter).init();
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_thread_names(true)
+            .init();
     }
 
     std::panic::set_hook(Box::new(|info| {
-        tracing::error!("PANIC: {info}");
+        let current = std::thread::current();
+        let thread_name = current.name().unwrap_or("<unnamed>");
+        if let Some(loc) = info.location() {
+            tracing::error!(
+                "PANIC on thread '{thread_name}' at {}:{}:{}: {info}",
+                loc.file(),
+                loc.line(),
+                loc.column()
+            );
+        } else {
+            tracing::error!("PANIC on thread '{thread_name}': {info}");
+        }
     }));
 
     log_path
@@ -60,6 +80,7 @@ fn init_logging() -> std::path::PathBuf {
 
 #[derive(Default, Debug)]
 struct CliArgs {
+    diag: bool,
     list_sources: bool,
     window_filter: Option<String>,
     dry_run_override: Option<bool>,
@@ -77,6 +98,7 @@ fn parse_cli() -> CliArgs {
     let mut cli = CliArgs::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--diag" => cli.diag = true,
             "--list-sources" => cli.list_sources = true,
             "--dry-run" => cli.dry_run_override = Some(true),
             "--live" => cli.dry_run_override = Some(false),
@@ -96,6 +118,101 @@ fn parse_cli() -> CliArgs {
     cli
 }
 
+fn run_diag_cli() {
+    use std::net::{TcpStream, ToSocketAddrs};
+    use std::time::{Duration, Instant};
+
+    let cfg = config::AppConfig::load();
+    let logical_cores = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let (w, h) = cfg.preset.dimensions();
+    let fps = cfg.preset.fps();
+    let stream_key_set = !cfg.stream_key.trim().is_empty();
+    let twitch_signed_in = !cfg.twitch_access_token.trim().is_empty();
+    let twitch_login = if cfg.twitch_login.trim().is_empty() {
+        "<none>"
+    } else {
+        cfg.twitch_login.as_str()
+    };
+
+    tracing::info!(
+        "DIAG system: version={}, os={}/{}, logical_cores={logical_cores}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+    tracing::info!(
+        "DIAG paths: config={}, log={}",
+        config::AppConfig::config_path().display(),
+        config::AppConfig::log_path().display()
+    );
+    tracing::info!(
+        "DIAG config: preset={:?} ({w}x{h}@{fps}fps), video={}kbps, audio={}kbps ({:?}, mic={}), dry_run={}",
+        cfg.preset,
+        cfg.video_bitrate_kbps,
+        cfg.audio_bitrate_kbps,
+        cfg.audio_mode,
+        cfg.mic_enabled,
+        cfg.dry_run_local_test
+    );
+    tracing::info!(
+        "DIAG ingest: url={}, stream_key_set={stream_key_set}, twitch_signed_in={twitch_signed_in}, twitch_login={twitch_login}",
+        cfg.ingest_url
+    );
+
+    let sources = platform::enumerate_sources();
+    tracing::info!("DIAG capture_sources: count={}", sources.len());
+    for (i, src) in sources.iter().enumerate() {
+        tracing::info!("DIAG source[{i}]: {}", src.label);
+    }
+
+    let mut sampler = diag::ProcessSampler::new();
+    let snap = sampler.sample();
+    tracing::info!(
+        "DIAG process: ram_ws={:.1}MB, ram_priv={:.1}MB, handles={}",
+        snap.working_set_mb,
+        snap.private_mb,
+        snap.handles
+    );
+
+    match protocol::rtmp::RtmpEndpoint::parse(&cfg.ingest_url) {
+        Ok(ep) => {
+            let addr_str = format!("{}:{}", ep.host, ep.port);
+            let t0 = Instant::now();
+            match addr_str.to_socket_addrs() {
+                Ok(mut addrs) => {
+                    if let Some(sock_addr) = addrs.next() {
+                        match TcpStream::connect_timeout(&sock_addr, Duration::from_secs(3)) {
+                            Ok(_stream) => {
+                                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                tracing::info!(
+                                    "DIAG ingest_tcp_probe: OK host={} ({sock_addr}) tcp={ms:.1}ms",
+                                    ep.host
+                                );
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    "DIAG ingest_tcp_probe: FAILED host={} ({sock_addr}): {e}",
+                                    ep.host
+                                );
+                            }
+                        }
+                    } else {
+                        tracing::warn!("DIAG ingest_tcp_probe: DNS returned no addresses for {addr_str}");
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!("DIAG ingest_tcp_probe: DNS lookup failed for {addr_str}: {e}");
+                }
+            }
+        }
+        Err(e) => {
+            tracing::warn!("DIAG ingest_tcp_probe: invalid ingest URL '{}': {e:#}", cfg.ingest_url);
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let log_path = init_logging();
     let cli = parse_cli();
@@ -104,6 +221,11 @@ fn main() -> eframe::Result<()> {
         env!("CARGO_PKG_VERSION"),
         log_path.display()
     );
+
+    if cli.diag {
+        run_diag_cli();
+        return Ok(());
+    }
 
     if cli.list_sources {
         let sources = platform::enumerate_sources();

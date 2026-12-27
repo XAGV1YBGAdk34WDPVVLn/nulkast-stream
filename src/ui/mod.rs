@@ -1,6 +1,7 @@
 mod twitch_panel;
 
 use crate::config::{AppConfig, AudioCaptureMode, VideoPreset, TWITCH_INGEST_SERVERS};
+use crate::diag;
 use crate::pipeline::StreamPipeline;
 use crate::platform::{enumerate_sources, find_source_by_title_key, CaptureSource, CaptureTarget};
 use crate::stats::{StreamState, StreamStats};
@@ -45,6 +46,8 @@ pub struct NulKastApp {
     show_stream_key: bool,
     stats: Arc<StreamStats>,
     pipeline: Option<StreamPipeline>,
+    process_sampler: diag::ProcessSampler,
+    diag_copied_at: Option<Instant>,
 
     // Twitch API state
     pub(super) twitch_tx: Sender<TwitchUiEvent>,
@@ -113,6 +116,8 @@ impl NulKastApp {
             show_stream_key: false,
             stats,
             pipeline: None,
+            process_sampler: diag::ProcessSampler::new(),
+            diag_copied_at: None,
             twitch_tx,
             twitch_rx,
             twitch_busy: false,
@@ -222,6 +227,13 @@ impl NulKastApp {
             return;
         }
         let _ = self.cfg.save();
+        tracing::info!(
+            "UI start_stream: target='{}', preset={:?}, bitrate={}kbps, dry_run={}",
+            target_label,
+            self.cfg.preset,
+            self.cfg.video_bitrate_kbps,
+            self.cfg.dry_run_local_test
+        );
         self.pipeline = Some(StreamPipeline::start(
             self.cfg.clone(),
             target,
@@ -232,11 +244,34 @@ impl NulKastApp {
 
     fn stop_stream(&mut self) {
         if let Some(ref p) = self.pipeline {
+            tracing::info!("UI stop_stream requested");
             p.request_stop();
             if self.stats.state() != StreamState::Error {
                 self.stats
                     .set_state(StreamState::Stopping, "Stopping stream...");
             }
+        }
+    }
+
+    fn open_log_file(&self, ctx: &egui::Context) {
+        let log_path = AppConfig::log_path();
+        tracing::info!("UI Open Log clicked ({})", log_path.display());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "start", "", &log_path.to_string_lossy()])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+            let _ = ctx;
+        }
+        #[cfg(not(windows))]
+        {
+            ctx.open_url(egui::OpenUrl::new_tab(format!(
+                "file://{}",
+                log_path.display()
+            )));
         }
     }
 }
@@ -333,6 +368,38 @@ impl eframe::App for NulKastApp {
                         .show(ui, |ui| {
                             ui.label(RichText::new(state.label()).strong().color(Color32::WHITE));
                         });
+                    ui.add_space(4.0);
+                    if ui
+                        .small_button("Open Log")
+                        .on_hover_text(format!("Open {}", AppConfig::log_path().display()))
+                        .clicked()
+                    {
+                        self.open_log_file(ctx);
+                    }
+                    let copied_recently = self
+                        .diag_copied_at
+                        .map(|t| t.elapsed() < Duration::from_secs(2))
+                        .unwrap_or(false);
+                    let copy_label = if copied_recently {
+                        "Copied!"
+                    } else {
+                        "Copy Diag"
+                    };
+                    if ui
+                        .small_button(copy_label)
+                        .on_hover_text(
+                            "Copy diagnostic report + last 25 log lines (secrets redacted)",
+                        )
+                        .clicked()
+                    {
+                        let snap = self.process_sampler.sample();
+                        let tail = diag::read_log_tail(25);
+                        let report =
+                            diag::format_diag_report(&self.cfg, &self.stats, &snap, &tail);
+                        ctx.copy_text(report);
+                        self.diag_copied_at = Some(Instant::now());
+                        tracing::info!("UI Copy Diag copied redacted diagnostic report to clipboard");
+                    }
                 });
             });
             ui.add_space(6.0);

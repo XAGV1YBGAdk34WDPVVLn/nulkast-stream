@@ -89,6 +89,11 @@ impl WindowsAacEncoder {
             let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
         }
 
+        let actual_kbps = (bytes_per_sec * 8) / 1000;
+        tracing::info!(
+            "AAC-LC MFT initialized: 48000Hz stereo, {actual_kbps}kbps (out_buf={output_buf_size}B)"
+        );
+
         Ok(Self {
             mft,
             in_sample,

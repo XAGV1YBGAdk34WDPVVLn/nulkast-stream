@@ -311,7 +311,7 @@ impl NvencD3d11Encoder {
         &mut self,
         nv12_texture: &ID3D11Texture2D,
         timestamp_ms: u64,
-        out_tags: &mut Vec<(Vec<u8>, u32, bool)>,
+        out_tags: &mut Vec<(Vec<u8>, u32, bool, u32)>,
     ) -> Result<()> {
         let registered = self.get_or_register_texture(nv12_texture)?;
         let map_fn = self
@@ -384,11 +384,12 @@ impl NvencD3d11Encoder {
                 self.scratch.extend_from_slice(slice);
             }
             let ts = lock_params.outputTimeStamp as u32;
+            let avg_qp = lock_params.frameAvgQP;
             let _ = unsafe { unlock_fn(self.session, self.bitstream_buf) };
 
             if !self.scratch.is_empty() {
                 if let Some((tag, is_keyframe)) = flv::build_avc_nalu_tag(&self.scratch, 0) {
-                    out_tags.push((tag, ts, is_keyframe));
+                    out_tags.push((tag, ts, is_keyframe, avg_qp));
                 }
             }
             Ok(())

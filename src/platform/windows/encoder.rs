@@ -95,7 +95,7 @@ impl VideoEncoder {
         bitrate_kbps: u32,
         need_seq_hdr: bool,
         stop: &AtomicBool,
-        out_tags: &mut Vec<(Vec<u8>, u32, bool)>,
+        out_tags: &mut Vec<(Vec<u8>, u32, bool, u32)>,
     ) -> Result<Option<Vec<u8>>> {
         out_tags.clear();
         match self {
@@ -145,7 +145,7 @@ impl VideoEncoder {
                         }
                     }
                     if let Some((tag, is_keyframe)) = flv::build_avc_nalu_tag(&annex_b, 0) {
-                        out_tags.push((tag, pkt_ts_ms, is_keyframe));
+                        out_tags.push((tag, pkt_ts_ms, is_keyframe, 0));
                     }
                 }
                 Ok(discovered_hdr)

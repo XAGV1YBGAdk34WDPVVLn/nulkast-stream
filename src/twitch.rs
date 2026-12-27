@@ -140,9 +140,16 @@ pub fn start_device_auth(client_id: &str) -> Result<DeviceAuthStart> {
         .send_form(&[("client_id", client_id), ("scopes", TWITCH_SCOPES)]);
 
     match resp {
-        Ok(r) => r
-            .into_json::<DeviceAuthStart>()
-            .context("Failed to parse Twitch device auth response"),
+        Ok(r) => {
+            let parsed = r
+                .into_json::<DeviceAuthStart>()
+                .context("Failed to parse Twitch device auth response")?;
+            tracing::info!(
+                "Twitch OAuth device auth started (user_code={})",
+                parsed.user_code
+            );
+            Ok(parsed)
+        }
         Err(ureq::Error::Status(code, r)) => {
             let body = r.into_string().unwrap_or_default();
             bail!("Twitch device auth failed (HTTP {code}): {body}");
@@ -240,11 +247,13 @@ impl TwitchClient {
     }
 
     fn try_refresh(&mut self) -> Result<()> {
+        tracing::info!("Twitch OAuth access token expired (HTTP 401); refreshing token...");
         let new_tokens = refresh_tokens(&self.client_id, &self.refresh_token)?;
         self.access_token = new_tokens.access_token;
         if !new_tokens.refresh_token.is_empty() {
             self.refresh_token = new_tokens.refresh_token;
         }
+        tracing::info!("Twitch OAuth access token refreshed successfully");
         Ok(())
     }
 
@@ -337,7 +346,15 @@ impl TwitchClient {
     ) -> Result<()> {
         let url = format!("{HELIX_BASE}/channels?broadcaster_id={}", url_encode(broadcaster_id));
         let payload = serde_json::to_value(req)?;
-        self.request_empty("PATCH", &url, Some(&payload))
+        self.request_empty("PATCH", &url, Some(&payload))?;
+        tracing::info!(
+            "Twitch Helix PATCH /channels succeeded: broadcaster_id={broadcaster_id}, title_len={}, game_id='{}', tags={}, lang='{}'",
+            req.title.len(),
+            req.game_id,
+            req.tags.len(),
+            req.broadcaster_language
+        );
+        Ok(())
     }
 
     pub fn search_categories(&mut self, query: &str) -> Result<Vec<CategoryItem>> {
@@ -375,7 +392,11 @@ impl TwitchClient {
             "user_id": user_id,
             "description": desc,
         });
-        self.request_empty("POST", &url, Some(&payload))
+        self.request_empty("POST", &url, Some(&payload))?;
+        tracing::info!(
+            "Twitch Helix POST /streams/markers succeeded: user_id={user_id}, desc='{desc}'"
+        );
+        Ok(())
     }
 }
 

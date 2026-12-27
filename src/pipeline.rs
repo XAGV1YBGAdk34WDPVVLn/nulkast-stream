@@ -31,6 +31,16 @@ enum OutPacket {
     },
 }
 
+fn spawn_named<F>(name: &str, f: F) -> JoinHandle<()>
+where
+    F: FnOnce() + Send + 'static,
+{
+    thread::Builder::new()
+        .name(name.to_string())
+        .spawn(f)
+        .expect("failed to spawn worker thread")
+}
+
 pub struct StreamPipeline {
     stop: Arc<AtomicBool>,
     handles: Vec<JoinHandle<()>>,
@@ -62,7 +72,7 @@ impl StreamPipeline {
             let stop = stop.clone();
             let stats = stats.clone();
             let cfg = cfg.clone();
-            handles.push(thread::spawn(move || {
+            handles.push(spawn_named("nk-net", move || {
                 run_network_loop(cfg, pkt_rx, stop, stats);
                 tracing::info!("Network thread exited");
             }));
@@ -75,7 +85,7 @@ impl StreamPipeline {
             let stats_v = stats.clone();
             let cfg_v = cfg.clone();
             let tx_v = pkt_tx.clone();
-            handles.push(thread::spawn(move || {
+            handles.push(spawn_named("nk-video", move || {
                 if let Err(e) = run_windows_video_loop(
                     cfg_v,
                     target,
@@ -96,7 +106,7 @@ impl StreamPipeline {
             let stats_a = stats.clone();
             let cfg_a = cfg.clone();
             let tx_a = pkt_tx;
-            handles.push(thread::spawn(move || {
+            handles.push(spawn_named("nk-audio", move || {
                 if let Err(e) =
                     run_windows_audio_loop(cfg_a, session_epoch, tx_a, stop_a, stats_a)
                 {
@@ -152,15 +162,17 @@ impl StreamPipeline {
     pub fn stop_nonblocking(mut self, stats: Arc<StreamStats>) {
         self.request_stop();
         let handles: Vec<JoinHandle<()>> = self.handles.drain(..).collect();
-        thread::spawn(move || {
-            for h in handles {
-                let _ = h.join();
-            }
-            if stats.state() != StreamState::Error {
-                stats.set_state(StreamState::Idle, "Stopped");
-            }
-            tracing::info!("Pipeline stopped cleanly");
-        });
+        let _ = thread::Builder::new()
+            .name("nk-stop".to_string())
+            .spawn(move || {
+                for h in handles {
+                    let _ = h.join();
+                }
+                if stats.state() != StreamState::Error {
+                    stats.set_state(StreamState::Idle, "Stopped");
+                }
+                tracing::info!("Pipeline stopped cleanly");
+            });
     }
 }
 
@@ -501,7 +513,7 @@ fn run_windows_video_loop(
         let mut captured_frames: u64 = 0;
         let mut encoded_packets: u64 = 0;
         let mut keyframes: u64 = 0;
-        let mut flv_tags: Vec<(Vec<u8>, u32, bool)> = Vec::with_capacity(4);
+        let mut flv_tags: Vec<(Vec<u8>, u32, bool, u32)> = Vec::with_capacity(4);
 
         if let Some(hdr) = encoder.avc_sequence_header() {
             let _ = tx.send(OutPacket::VideoSeqHeader(hdr));
@@ -520,6 +532,7 @@ fn run_windows_video_loop(
         let mut last_standby_draw = Instant::now() - Duration::from_secs(1);
         let mut last_rebind_attempt = Instant::now() - Duration::from_secs(1);
         let mut last_heartbeat = Instant::now();
+        let mut proc_sampler = crate::diag::ProcessSampler::new();
         let mut last_abr_tick = Instant::now();
         let mut abr = DynamicBitrateController::new(cfg.video_bitrate_kbps);
         let mut fps_window_start = Instant::now();
@@ -530,6 +543,9 @@ fn run_windows_video_loop(
         let mut frame_bytes_sum: u64 = 0;
         let mut idr_bytes_sum: u64 = 0;
         let mut idr_count: u64 = 0;
+        let mut qp_sum: u64 = 0;
+        let mut qp_max: u32 = 0;
+        let mut qp_count: u64 = 0;
         let mut drop_events: u64 = 0;
         let mut dropped_in_burst: u64 = 0;
 
@@ -651,9 +667,16 @@ fn run_windows_video_loop(
             }
             enc_count += 1;
 
-            for (tag, pkt_ts_ms, is_keyframe) in flv_tags.drain(..) {
+            for (tag, pkt_ts_ms, is_keyframe, avg_qp) in flv_tags.drain(..) {
                 encoded_packets += 1;
                 frame_bytes_sum += tag.len() as u64;
+                if avg_qp > 0 {
+                    qp_sum += avg_qp as u64;
+                    if avg_qp > qp_max {
+                        qp_max = avg_qp;
+                    }
+                    qp_count += 1;
+                }
                 if is_keyframe {
                     idr_bytes_sum += tag.len() as u64;
                     idr_count += 1;
@@ -751,8 +774,13 @@ fn run_windows_video_loop(
                 } else {
                     0.0
                 };
+                let qp_avg = if qp_count > 0 {
+                    qp_sum as f64 / qp_count as f64
+                } else {
+                    0.0
+                };
                 tracing::info!(
-                    "Video heartbeat: attached={}, state={:?}, fps={:.1}, target={}kbps, enc_avg={enc_avg:.2}ms, enc_max={enc_ms_max:.1}ms, frame_kb={frame_kb:.1}, idr_kb={idr_kb:.1}, q_depth={}/240, encoded={}, dropped={}, drop_events={drop_events}, wgc_age={:.1}s",
+                    "Video heartbeat: attached={}, state={:?}, fps={:.1}, target={}kbps, enc_avg={enc_avg:.2}ms, enc_max={enc_ms_max:.1}ms, qp_avg={qp_avg:.1}, qp_max={qp_max}, frame_kb={frame_kb:.1}, idr_kb={idr_kb:.1}, q_depth={}/240, encoded={}, dropped={}, drop_events={drop_events}, wgc_age={:.1}s",
                     capture.is_attached(),
                     stats.state(),
                     stats.fps(),
@@ -762,12 +790,26 @@ fn run_windows_video_loop(
                     stats.frames_dropped.load(Ordering::Relaxed),
                     capture.secs_since_last_frame(),
                 );
+                let snap = proc_sampler.sample();
+                let up = stats.uptime_secs();
+                let (uh, um, us) = (up / 3600, (up % 3600) / 60, up % 60);
+                tracing::info!(
+                    "Sys heartbeat: uptime={uh:02}:{um:02}:{us:02}, cpu={:.2}% ({:.2} cores), ram_ws={:.1}MB, ram_priv={:.1}MB, handles={}",
+                    snap.cpu_sys_pct,
+                    snap.cpu_cores,
+                    snap.working_set_mb,
+                    snap.private_mb,
+                    snap.handles,
+                );
                 enc_ms_sum = 0.0;
                 enc_ms_max = 0.0;
                 enc_count = 0;
                 frame_bytes_sum = 0;
                 idr_bytes_sum = 0;
                 idr_count = 0;
+                qp_sum = 0;
+                qp_max = 0;
+                qp_count = 0;
             }
         }
         tracing::info!(
@@ -817,13 +859,13 @@ fn run_windows_audio_loop(
         let mut child_threads = Vec::new();
         if cfg.audio_mode != AudioCaptureMode::Disabled {
             let s = stop.clone();
-            child_threads.push(thread::spawn(move || {
+            child_threads.push(spawn_named("nk-wasapi-game", move || {
                 let _ = run_wasapi_capture(WasapiSource::DesktopLoopback, game_tx, s);
             }));
         }
         if cfg.mic_enabled {
             let s = stop.clone();
-            child_threads.push(thread::spawn(move || {
+            child_threads.push(spawn_named("nk-wasapi-mic", move || {
                 let _ = run_wasapi_capture(WasapiSource::DefaultMicrophone, mic_tx, s);
             }));
         }
@@ -837,6 +879,13 @@ fn run_windows_audio_loop(
 
         // Sample-accurate 48 kHz audio clock locked to session_epoch (zero cumulative drift)
         let mut audio_frame_idx: u64 = 0;
+        let mut last_audio_hb = Instant::now();
+        let mut aac_sent_win: u64 = 0;
+        let mut aac_dropped_win: u64 = 0;
+        let mut game_underrun_frames: u64 = 0;
+        let mut overruns_trimmed: u64 = 0;
+        let mut game_peak_max_db: f32 = -100.0;
+        let mut mic_peak_max_db: f32 = -100.0;
 
         while !stop.load(Ordering::Relaxed) {
             let deadline = session_epoch
@@ -852,6 +901,7 @@ fn run_windows_audio_loop(
                 if game_q.len() > MAX_AUDIO_QUEUE_SAMPLES {
                     let excess = game_q.len() - MAX_AUDIO_QUEUE_SAMPLES;
                     game_q.drain(..excess);
+                    overruns_trimmed += 1;
                 }
             }
             while let Ok(chunk) = mic_rx.try_recv() {
@@ -859,9 +909,13 @@ fn run_windows_audio_loop(
                 if mic_q.len() > MAX_AUDIO_QUEUE_SAMPLES {
                     let excess = mic_q.len() - MAX_AUDIO_QUEUE_SAMPLES;
                     mic_q.drain(..excess);
+                    overruns_trimmed += 1;
                 }
             }
 
+            if cfg.audio_mode != AudioCaptureMode::Disabled && game_q.len() < game_frame.len() {
+                game_underrun_frames += 1;
+            }
             for s in &mut game_frame {
                 *s = game_q.pop_front().unwrap_or(0.0);
             }
@@ -888,6 +942,12 @@ fn run_windows_audio_loop(
             );
             stats.set_game_peak_db(gdb);
             stats.set_mic_peak_db(mdb);
+            if gdb > game_peak_max_db {
+                game_peak_max_db = gdb;
+            }
+            if mdb > mic_peak_max_db {
+                mic_peak_max_db = mdb;
+            }
 
             let ts_ms = (audio_frame_idx * 1024 * 1000) / 48_000;
             audio_frame_idx += 1;
@@ -895,8 +955,27 @@ fn run_windows_audio_loop(
             if let Ok(frames) = aac.encode_pcm(&mixed_i16, ts_ms) {
                 for (raw_aac, pkt_ts) in frames {
                     let tag = flv::build_aac_raw_tag(&raw_aac);
-                    let _ = tx.try_send(OutPacket::AudioFrame { tag, ts_ms: pkt_ts });
+                    if tx.try_send(OutPacket::AudioFrame { tag, ts_ms: pkt_ts }).is_ok() {
+                        aac_sent_win += 1;
+                    } else {
+                        aac_dropped_win += 1;
+                    }
                 }
+            }
+
+            if last_audio_hb.elapsed() >= Duration::from_secs(30) {
+                last_audio_hb = Instant::now();
+                tracing::info!(
+                    "Audio heartbeat: aac_sent={aac_sent_win}, aac_dropped={aac_dropped_win}, game_peak={game_peak_max_db:.1}dB, mic_peak={mic_peak_max_db:.1}dB, game_q={}, mic_q={}, underruns={game_underrun_frames}, overruns_trimmed={overruns_trimmed}",
+                    game_q.len(),
+                    mic_q.len(),
+                );
+                aac_sent_win = 0;
+                aac_dropped_win = 0;
+                game_underrun_frames = 0;
+                overruns_trimmed = 0;
+                game_peak_max_db = -100.0;
+                mic_peak_max_db = -100.0;
             }
         }
 

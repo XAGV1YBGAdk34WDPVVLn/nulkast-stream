@@ -11,8 +11,8 @@ use rml_rtmp::sessions::{
 };
 use rml_rtmp::time::RtmpTimestamp;
 use std::io::{Read, Write};
-use std::net::TcpStream;
-use std::time::Duration;
+use std::net::{SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RtmpEndpoint {
@@ -67,10 +67,13 @@ enum Transport {
 }
 
 impl Transport {
-    fn connect(ep: &RtmpEndpoint) -> Result<Self> {
+    fn connect(ep: &RtmpEndpoint) -> Result<(Self, Option<SocketAddr>, f64, f64)> {
         let addr = format!("{}:{}", ep.host, ep.port);
+        let t_tcp = Instant::now();
         let tcp = TcpStream::connect(&addr)
             .with_context(|| format!("Failed to connect TCP to {addr}"))?;
+        let tcp_ms = t_tcp.elapsed().as_secs_f64() * 1000.0;
+        let peer_addr = tcp.peer_addr().ok();
         let _ = tcp.set_nodelay(true);
         let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
@@ -98,13 +101,15 @@ impl Transport {
         }
 
         if ep.use_tls {
+            let t_tls = Instant::now();
             let connector = TlsConnector::new().context("Failed to initialize TLS connector")?;
             let tls = connector
                 .connect(&ep.host, tcp)
                 .with_context(|| format!("TLS handshake failed for {}", ep.host))?;
-            Ok(Transport::Tls(tls))
+            let tls_ms = t_tls.elapsed().as_secs_f64() * 1000.0;
+            Ok((Transport::Tls(tls), peer_addr, tcp_ms, tls_ms))
         } else {
-            Ok(Transport::Plain(tcp))
+            Ok((Transport::Plain(tcp), peer_addr, tcp_ms, 0.0))
         }
     }
 
@@ -189,7 +194,8 @@ impl RtmpPublisher {
         }
 
         let endpoint = RtmpEndpoint::parse(ingest_url)?;
-        let mut transport = Transport::connect(&endpoint)?;
+        let (mut transport, peer_addr, tcp_ms, tls_ms) = Transport::connect(&endpoint)?;
+        let t_rtmp = Instant::now();
 
         // 1. RTMP Handshake (C0+C1 -> S0+S1+S2 -> C2)
         let mut handshake = Handshake::new(PeerType::Client);
@@ -326,6 +332,16 @@ impl RtmpPublisher {
         publisher.transport.set_read_timeout(Some(Duration::from_millis(100)));
         let _ = publisher.transport.flush();
 
+        let rtmp_pub_ms = t_rtmp.elapsed().as_secs_f64() * 1000.0;
+        let proto = if endpoint.use_tls { "RTMPS" } else { "RTMP" };
+        let peer_str = peer_addr
+            .map(|a| a.to_string())
+            .unwrap_or_else(|| format!("{}:{}", endpoint.host, endpoint.port));
+        tracing::info!(
+            "{proto} connected to {} ({peer_str}): tcp={tcp_ms:.1}ms, tls={tls_ms:.1}ms, rtmp_pub={rtmp_pub_ms:.1}ms",
+            endpoint.host
+        );
+
         Ok(publisher)
     }
 
@@ -394,9 +410,28 @@ impl RtmpPublisher {
     fn handle_results(&mut self, results: Vec<ClientSessionResult>) -> Result<usize> {
         let mut total_bytes = 0usize;
         for res in results {
-            if let ClientSessionResult::OutboundResponse(pkt) = res {
-                total_bytes += pkt.bytes.len();
-                self.transport.write_all(&pkt.bytes)?;
+            match res {
+                ClientSessionResult::OutboundResponse(pkt) => {
+                    total_bytes += pkt.bytes.len();
+                    self.transport.write_all(&pkt.bytes)?;
+                }
+                ClientSessionResult::RaisedEvent(ev) => match ev {
+                    ClientSessionEvent::ConnectionRequestRejected { description } => {
+                        tracing::warn!("RTMP server rejected connection: {description}");
+                    }
+                    ClientSessionEvent::AcknowledgementReceived { bytes_received } => {
+                        tracing::debug!("RTMP server ack: bytes_received={bytes_received}");
+                    }
+                    ClientSessionEvent::UnhandleableAmf0Command { command_name, .. } => {
+                        tracing::debug!("RTMP server AMF0 command: {command_name}");
+                    }
+                    other => {
+                        tracing::info!("RTMP server event: {other:?}");
+                    }
+                },
+                ClientSessionResult::UnhandleableMessageReceived(msg) => {
+                    tracing::debug!("RTMP unhandleable server message: {msg:?}");
+                }
             }
         }
         Ok(total_bytes)

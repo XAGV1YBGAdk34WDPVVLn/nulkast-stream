@@ -252,21 +252,23 @@ impl WgcGpuCapture {
         self.attached_hwnd = None;
         self.closed.store(false, Ordering::Relaxed);
         if session.is_some() || pool.is_some() || item.is_some() || prev_frame.is_some() {
-            std::thread::spawn(move || {
-                if let Some(f) = prev_frame {
-                    let _ = f.Close();
-                }
-                if let Some(s) = session {
-                    let _ = s.Close();
-                }
-                if let Some(p) = pool {
-                    while let Ok(frame) = p.TryGetNextFrame() {
-                        let _ = frame.Close();
+            let _ = std::thread::Builder::new()
+                .name("nk-wgc-detach".to_string())
+                .spawn(move || {
+                    if let Some(f) = prev_frame {
+                        let _ = f.Close();
                     }
-                    let _ = p.Close();
-                }
-                drop(item);
-            });
+                    if let Some(s) = session {
+                        let _ = s.Close();
+                    }
+                    if let Some(p) = pool {
+                        while let Ok(frame) = p.TryGetNextFrame() {
+                            let _ = frame.Close();
+                        }
+                        let _ = p.Close();
+                    }
+                    drop(item);
+                });
         }
     }
 
@@ -275,6 +277,15 @@ impl WgcGpuCapture {
         if key == self.last_src_size {
             return Ok(());
         }
+        tracing::info!(
+            "WGC source resolution changed: {}x{} -> {}x{} (output {}x{})",
+            self.last_src_size.0,
+            self.last_src_size.1,
+            src_w,
+            src_h,
+            self.out_width,
+            self.out_height
+        );
         let (ve, vp) = create_video_processor(
             &self.video_device,
             &self.video_context,
