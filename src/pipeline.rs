@@ -374,6 +374,8 @@ fn run_network_loop(
         let mut last_net_hb = Instant::now();
         let mut last_slow_send_log = Instant::now() - Duration::from_secs(10);
         let mut window_bytes: u64 = 0;
+        let mut hb_bytes: u64 = 0;
+        let mut peak_1s_kbps: u32 = 0;
         let mut video_hdrs_sent: u64 = 0;
         let mut video_frames_sent: u64 = 0;
         let mut audio_frames_sent: u64 = 0;
@@ -482,6 +484,7 @@ fn run_network_loop(
                                 );
                             }
                             window_bytes += n as u64;
+                            hb_bytes += n as u64;
                             stats.bytes_sent.fetch_add(n as u64, Ordering::Relaxed);
                         }
                         Err(e) => {
@@ -503,23 +506,29 @@ fn run_network_loop(
             if elapsed >= 1.0 {
                 let kbps = ((window_bytes as f64 * 8.0) / elapsed / 1000.0) as u32;
                 stats.set_bitrate_kbps(kbps);
+                if kbps > peak_1s_kbps {
+                    peak_1s_kbps = kbps;
+                }
                 window_bytes = 0;
                 window_start = Instant::now();
             }
 
-            if last_net_hb.elapsed() >= Duration::from_secs(30) {
+            let hb_elapsed = last_net_hb.elapsed().as_secs_f64();
+            if hb_elapsed >= 30.0 {
                 last_net_hb = Instant::now();
+                let avg_30s_kbps = ((hb_bytes as f64 * 8.0) / hb_elapsed.max(0.001) / 1000.0) as u32;
                 let send_avg = if send_count > 0 {
                     send_ms_sum / send_count as f64
                 } else {
                     0.0
                 };
                 tracing::info!(
-                    "Net heartbeat: state={:?}, bitrate={}kbps, v_sent={v_sent_win}, a_sent={a_sent_win}, q_depth={}/240 (max={q_max}), send_avg={send_avg:.2}ms, send_max={send_ms_max:.1}ms, poll_max={poll_ms_max:.1}ms",
+                    "Net heartbeat: state={:?}, bitrate={avg_30s_kbps}kbps (peak_1s={peak_1s_kbps}kbps), v_sent={v_sent_win}, a_sent={a_sent_win}, q_depth={}/240 (max={q_max}), send_avg={send_avg:.2}ms, send_max={send_ms_max:.1}ms, poll_max={poll_ms_max:.1}ms",
                     stats.state(),
-                    stats.bitrate_kbps(),
                     rx.len(),
                 );
+                hb_bytes = 0;
+                peak_1s_kbps = 0;
                 v_sent_win = 0;
                 a_sent_win = 0;
                 send_count = 0;

@@ -112,8 +112,8 @@ Environment variables can force a specific GPU adapter, encoder backend, or NVEN
 Zero Rust or MinGW toolchains required on your host machine; everything compiles inside the `Dockerfile.build` container.
 
 ```bash
-git clone https://github.com/XAGV1YBGAdk34WDPVVLn/nulkast-stream.git
-cd nulkast-stream
+git clone https://github.com/XAGV1YBGAdk34WDPVVLn/nulkast-streamer.git
+cd nulkast-streamer
 
 # Run all 35 unit tests & C-ABI GPU driver emulation tests inside Docker
 make test
@@ -133,8 +133,8 @@ make install-win
 Requires the [Rust toolchain](https://rustup.rs/) (`stable` MSVC or GNU target):
 
 ```powershell
-git clone https://github.com/XAGV1YBGAdk34WDPVVLn/nulkast-stream.git
-cd nulkast-stream
+git clone https://github.com/XAGV1YBGAdk34WDPVVLn/nulkast-streamer.git
+cd nulkast-streamer
 
 cargo test
 cargo build --release

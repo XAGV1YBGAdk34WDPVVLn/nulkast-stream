@@ -5,7 +5,7 @@ edition = "2021"
 description = "Zero-bloat native Windows NVIDIA hardware game streamer for Twitch (RTMPS)"
 license = "MIT"
 readme = "README.md"
-repository = "https://github.com/XAGV1YBGAdk34WDPVVLn/nulkast-stream"
+repository = "https://github.com/XAGV1YBGAdk34WDPVVLn/nulkast-streamer"
 keywords = ["streaming", "twitch", "rtmps", "nvenc", "amf", "windows"]
 
 [dependencies]

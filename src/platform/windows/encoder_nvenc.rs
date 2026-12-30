@@ -143,10 +143,11 @@ impl NvencD3d11Encoder {
                 encode_config.rcParams.rateControlMode = _NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_CBR;
                 encode_config.rcParams.averageBitRate = bitrate_bps;
                 encode_config.rcParams.maxBitRate = bitrate_bps;
-                encode_config.rcParams.vbvBufferSize = bitrate_bps;         // 1.0s VBV buffer for smooth TCP pacing
-                encode_config.rcParams.vbvInitialDelay = bitrate_bps / 2;   // 0.5s initial delay
+                encode_config.rcParams.vbvBufferSize = bitrate_bps / 2;   // 0.5s VBV buffer caps IDR bursts below Twitch's 8000kbps limit
+                encode_config.rcParams.vbvInitialDelay = bitrate_bps / 2; // full 0.5s initial VBV fill
                 encode_config.rcParams.multiPass =
                     _NV_ENC_MULTI_PASS::NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
+                encode_config.rcParams.set_strictGOPTarget(1);
                 encode_config.rcParams.set_enableAQ(1);
                 encode_config.rcParams.set_aqStrength(8);
                 // Smooth IDR keyframe bursts (OBS/FFmpeg streaming standard) so CBR stays locked
@@ -251,7 +252,7 @@ impl NvencD3d11Encoder {
         let new_bps = new_bitrate_kbps.max(300) * 1000;
         self.encode_config.rcParams.averageBitRate = new_bps;
         self.encode_config.rcParams.maxBitRate = new_bps;
-        self.encode_config.rcParams.vbvBufferSize = new_bps;
+        self.encode_config.rcParams.vbvBufferSize = new_bps / 2;
         self.encode_config.rcParams.vbvInitialDelay = new_bps / 2;
 
         let mut reconf_params: NV_ENC_RECONFIGURE_PARAMS =

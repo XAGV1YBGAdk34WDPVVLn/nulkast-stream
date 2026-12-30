@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 use windows::core::Interface;
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
@@ -64,6 +64,10 @@ pub struct WgcGpuCapture {
     nv12_output_views: Vec<ID3D11VideoProcessorOutputView>,
     nv12_ring_idx: usize,
     standby_tex: ID3D11Texture2D,
+    _standby_video_enum: ID3D11VideoProcessorEnumerator,
+    standby_video_processor: ID3D11VideoProcessor,
+    standby_nv12_output_views: Vec<ID3D11VideoProcessorOutputView>,
+    standby_input_view: ID3D11VideoProcessorInputView,
     input_view_cache: Vec<(usize, ID3D11VideoProcessorInputView)>,
 
     _item: Option<GraphicsCaptureItem>,
@@ -76,6 +80,7 @@ pub struct WgcGpuCapture {
     out_height: u32,
     fps: u32,
     closed: Arc<AtomicBool>,
+    closed_token: Option<EventRegistrationToken>,
     attached_hwnd: Option<isize>,
     detach_done_rx: Option<crossbeam_channel::Receiver<()>>,
     last_frame_at: Instant,
@@ -102,8 +107,17 @@ impl WgcGpuCapture {
         let inspectable = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_device)? };
         let winrt_device: IDirect3DDevice = inspectable.cast()?;
 
-        let (item_opt, frame_pool_opt, session_opt, closed, attached_hwnd, src_w, src_h, last_src_size) =
-            open_capture_target(&winrt_device, target, fps)?;
+        let (
+            item_opt,
+            frame_pool_opt,
+            session_opt,
+            closed,
+            closed_token,
+            attached_hwnd,
+            src_w,
+            src_h,
+            last_src_size,
+        ) = open_capture_target(&winrt_device, target, fps)?;
 
         let standby_desc = D3D11_TEXTURE2D_DESC {
             Width: crate::standby::STANDBY_WIDTH,
@@ -177,6 +191,49 @@ impl WgcGpuCapture {
             nv12_output_views.push(ov);
         }
 
+        // Dedicated VideoProcessor for standby frames so standby <-> game transitions never
+        // tear down and recreate the capture VideoProcessor/views.
+        let (standby_video_enum, standby_video_processor) = create_video_processor(
+            &video_device,
+            &video_context,
+            crate::standby::STANDBY_WIDTH,
+            crate::standby::STANDBY_HEIGHT,
+            out_width,
+            out_height,
+            fps,
+        )?;
+        let mut standby_nv12_output_views = Vec::with_capacity(NV12_RING_LEN);
+        for tex in &nv12_textures {
+            standby_nv12_output_views.push(create_output_view(
+                &video_device,
+                tex,
+                &standby_video_enum,
+            )?);
+        }
+        let standby_in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            FourCC: 0,
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_VPIV {
+                    MipSlice: 0,
+                    ArraySlice: 0,
+                },
+            },
+        };
+        let mut standby_in_opt: Option<ID3D11VideoProcessorInputView> = None;
+        unsafe {
+            video_device
+                .CreateVideoProcessorInputView(
+                    &standby_tex,
+                    &standby_video_enum,
+                    &standby_in_desc,
+                    Some(&mut standby_in_opt),
+                )
+                .context("CreateVideoProcessorInputView(standby) failed")?;
+        }
+        let standby_input_view =
+            standby_in_opt.ok_or_else(|| anyhow!("Standby VideoProcessorInputView was null"))?;
+
         Ok(Self {
             d3d_device,
             d3d_context,
@@ -188,6 +245,10 @@ impl WgcGpuCapture {
             nv12_output_views,
             nv12_ring_idx: 0,
             standby_tex,
+            _standby_video_enum: standby_video_enum,
+            standby_video_processor,
+            standby_nv12_output_views,
+            standby_input_view,
             input_view_cache: Vec::with_capacity(6),
             _item: item_opt,
             frame_pool: frame_pool_opt,
@@ -199,6 +260,7 @@ impl WgcGpuCapture {
             out_height,
             fps: fps.max(1),
             closed,
+            closed_token,
             attached_hwnd,
             detach_done_rx: None,
             last_frame_at: Instant::now(),
@@ -242,9 +304,16 @@ impl WgcGpuCapture {
         let pool = self.frame_pool.take();
         let item = self._item.take();
         let prev_frame = self.prev_wgc_frame.take();
+        let closed_token = self.closed_token.take();
         self.input_view_cache.clear();
+        unsafe {
+            self.d3d_context.Flush();
+        }
         self.attached_hwnd = None;
         self.closed.store(false, Ordering::Relaxed);
+        if let Some(rx) = self.detach_done_rx.take() {
+            let _ = rx.recv_timeout(std::time::Duration::from_millis(50));
+        }
         if session.is_some() || pool.is_some() || item.is_some() || prev_frame.is_some() {
             let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
             self.detach_done_rx = Some(done_rx);
@@ -268,6 +337,9 @@ impl WgcGpuCapture {
                             let _ = frame.Close();
                         }
                         let _ = p.Close();
+                    }
+                    if let (Some(ref it), Some(tok)) = (&item, closed_token) {
+                        let _ = it.RemoveClosed(tok);
                     }
                     drop(item);
                     unsafe {
@@ -309,6 +381,9 @@ impl WgcGpuCapture {
         self.video_processor = vp;
         self.nv12_output_views = new_views;
         self.input_view_cache.clear();
+        unsafe {
+            self.d3d_context.Flush();
+        }
         self.last_src_size = key;
         Ok(())
     }
@@ -395,7 +470,6 @@ impl WgcGpuCapture {
         src_w: u32,
         src_h: u32,
     ) -> Result<&ID3D11Texture2D> {
-        self.ensure_video_processor(src_w, src_h)?;
         unsafe {
             self.d3d_context.UpdateSubresource(
                 &self.standby_tex,
@@ -406,6 +480,35 @@ impl WgcGpuCapture {
                 0,
             );
         }
+        if src_w == crate::standby::STANDBY_WIDTH && src_h == crate::standby::STANDBY_HEIGHT {
+            let next_idx = (self.nv12_ring_idx + 1) % self.nv12_textures.len();
+            let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: true.into(),
+                pInputSurface: std::mem::ManuallyDrop::new(Some(self.standby_input_view.clone())),
+                ..Default::default()
+            };
+            let blt_res = unsafe {
+                self.video_context.VideoProcessorBlt(
+                    &self.standby_video_processor,
+                    &self.standby_nv12_output_views[next_idx],
+                    0,
+                    std::slice::from_ref(&stream),
+                )
+            };
+            unsafe {
+                let _ = std::mem::ManuallyDrop::take(&mut stream.pInputSurface);
+            }
+            blt_res.context("VideoProcessorBlt(standby) failed")?;
+            unsafe {
+                self.d3d_context.Flush();
+            }
+            self.nv12_ring_idx = next_idx;
+            self.last_frame_at = Instant::now();
+            self.has_frame = true;
+            return Ok(&self.nv12_textures[self.nv12_ring_idx]);
+        }
+
+        self.ensure_video_processor(src_w, src_h)?;
         let tex = self.standby_tex.clone();
         self.blt_to_next_nv12(&tex, "standby")
     }
@@ -413,16 +516,29 @@ impl WgcGpuCapture {
     /// Reattach WGC capture to a restarted window or monitor without dropping the stream.
     pub fn rebind_target(&mut self, target: &CaptureTarget) -> Result<()> {
         self.detach();
+        if let Some(rx) = self.detach_done_rx.take() {
+            let _ = rx.recv_timeout(std::time::Duration::from_millis(250));
+        }
         if matches!(target, CaptureTarget::WaitForWindow { .. }) {
             return Ok(());
         }
-        let (item_opt, frame_pool_opt, session_opt, closed, attached_hwnd, src_w, src_h, _) =
-            open_capture_target(&self.winrt_device, target, self.fps)?;
+        let (
+            item_opt,
+            frame_pool_opt,
+            session_opt,
+            closed,
+            closed_token,
+            attached_hwnd,
+            src_w,
+            src_h,
+            _,
+        ) = open_capture_target(&self.winrt_device, target, self.fps)?;
         let _ = self.ensure_video_processor(src_w, src_h);
         self._item = item_opt;
         self.frame_pool = frame_pool_opt;
         self._session = session_opt;
         self.closed = closed;
+        self.closed_token = closed_token;
         self.attached_hwnd = attached_hwnd;
         Ok(())
     }
@@ -503,6 +619,7 @@ fn open_capture_target(
     Option<Direct3D11CaptureFramePool>,
     Option<GraphicsCaptureSession>,
     Arc<AtomicBool>,
+    Option<EventRegistrationToken>,
     Option<isize>,
     u32,
     u32,
@@ -516,6 +633,7 @@ fn open_capture_target(
             None,
             None,
             Arc::new(AtomicBool::new(false)),
+            None,
             None,
             sw,
             sh,
@@ -545,10 +663,12 @@ fn open_capture_target(
 
     let closed = Arc::new(AtomicBool::new(false));
     let closed_flag = closed.clone();
-    let _ = item.Closed(&TypedEventHandler::new(move |_, _| {
-        closed_flag.store(true, Ordering::Relaxed);
-        Ok(())
-    }));
+    let closed_token = item
+        .Closed(&TypedEventHandler::new(move |_, _| {
+            closed_flag.store(true, Ordering::Relaxed);
+            Ok(())
+        }))
+        .ok();
 
     let size = item.Size()?;
     let sw = size.Width.max(16) as u32;
@@ -576,6 +696,7 @@ fn open_capture_target(
         Some(frame_pool),
         Some(session),
         closed,
+        closed_token,
         attached_hwnd,
         sw,
         sh,
