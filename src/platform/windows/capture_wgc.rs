@@ -50,8 +50,9 @@ use windows::Win32::System::WinRT::Direct3D11::{
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, IsWindowVisible};
 
-/// Double-buffered NV12 ring (saves ~6.2 MB VRAM vs 4 slots since NVENC/AMF encode is synchronous).
-const NV12_RING_LEN: usize = 2;
+/// 6-slot NV12 ring (~18.6 MB VRAM at 1080p) so NVENC's 2-B-frame reorder buffer
+/// (up to 4 in-flight textures) never collides with or double-maps an active slot.
+const NV12_RING_LEN: usize = 6;
 
 pub struct WgcGpuCapture {
     pub d3d_device: ID3D11Device,
@@ -388,9 +389,26 @@ impl WgcGpuCapture {
         Ok(())
     }
 
-    pub fn current_nv12_texture(&self) -> Option<&ID3D11Texture2D> {
+    pub fn has_nv12_frame(&self) -> bool {
         self.has_frame
-            .then(|| &self.nv12_textures[self.nv12_ring_idx])
+    }
+
+    /// Copy the most recent NV12 texture into the next ring slot on the GPU (<0.05 ms)
+    /// so repeated/standby frames still hand NVENC a distinct, unmapped surface when
+    /// B-frame reordering holds prior slots in flight.
+    pub fn duplicate_current_nv12(&mut self) -> Option<&ID3D11Texture2D> {
+        if !self.has_frame {
+            return None;
+        }
+        let prev_idx = self.nv12_ring_idx;
+        let next_idx = (prev_idx + 1) % self.nv12_textures.len();
+        unsafe {
+            self.d3d_context
+                .CopyResource(&self.nv12_textures[next_idx], &self.nv12_textures[prev_idx]);
+            self.d3d_context.Flush();
+        }
+        self.nv12_ring_idx = next_idx;
+        Some(&self.nv12_textures[self.nv12_ring_idx])
     }
 
     /// Blit a BGRA8 GPU texture into the next NV12 ring slot using a pointer-keyed
@@ -544,9 +562,10 @@ impl WgcGpuCapture {
     }
 
     /// Grab the latest frame from WGC (closing older queued frames immediately),
-    /// convert BGRA8 -> NV12 on the GPU into the next ring slot, and return it.
-    /// When detached (waiting for a restarted window), holds and returns the last NV12 frame.
-    pub fn acquire_nv12_texture(&mut self) -> Result<Option<&ID3D11Texture2D>> {
+    /// convert BGRA8 -> NV12 on the GPU into the next ring slot, and return `(texture, is_new_frame)`.
+    /// When no new WGC frame arrived on this tick, duplicates the last NV12 frame into a fresh
+    /// ring slot so NVENC's B-frame reorder queue never double-maps an in-flight surface.
+    pub fn acquire_nv12_texture(&mut self) -> Result<Option<(&ID3D11Texture2D, bool)>> {
         let mut latest_frame = None;
         if let Some(ref pool) = self.frame_pool {
             while let Ok(frame) = pool.TryGetNextFrame() {
@@ -577,7 +596,7 @@ impl WgcGpuCapture {
                 // Drop this pre-resize frame (still backed by the old pool dimensions) and
                 // hold the previous clean NV12 frame for 1 tick until the recreated pool delivers.
                 let _ = frame.Close();
-                return Ok(self.current_nv12_texture());
+                return Ok(self.duplicate_current_nv12().map(|t| (t, false)));
             }
 
             let surface = frame.Surface()?;
@@ -590,13 +609,10 @@ impl WgcGpuCapture {
             if let Some(old_frame) = self.prev_wgc_frame.replace(frame) {
                 let _ = old_frame.Close();
             }
+            return Ok(Some((&self.nv12_textures[self.nv12_ring_idx], true)));
         }
 
-        if self.has_frame {
-            Ok(Some(&self.nv12_textures[self.nv12_ring_idx]))
-        } else {
-            Ok(None)
-        }
+        Ok(self.duplicate_current_nv12().map(|t| (t, false)))
     }
 }
 
@@ -684,9 +700,10 @@ fn open_capture_target(
 
     let session = frame_pool.CreateCaptureSession(&item)?;
     let _ = session.SetIsBorderRequired(false);
-    // Cap DWM capture rate to target stream FPS so 144/240 Hz monitors don't waste 2-4x VRAM bandwidth
+    // Keep DWM capture above target stream FPS across 60/120/144/165/240/360 Hz panels
+    // (1/fps sits right on 4x240Hz / 1x60Hz VBlank edges and causes DWM to drop to 48/30fps)
     let min_interval = windows::Foundation::TimeSpan {
-        Duration: 10_000_000 / (fps.max(1) as i64),
+        Duration: crate::platform::wgc_min_update_interval_100ns(fps),
     };
     let _ = session.SetMinUpdateInterval(min_interval);
     session.StartCapture()?;

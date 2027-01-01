@@ -142,6 +142,19 @@ pub fn enumerate_sources() -> Vec<CaptureSource> {
     }]
 }
 
+/// Compute a safe `GraphicsCaptureSession::SetMinUpdateInterval` duration (in 100ns ticks)
+/// that avoids DWM VBlank skipping on 60/120/144/165/240/360 Hz monitors.
+///
+/// Setting `MinUpdateInterval` equal to `1/fps` (16.666ms at 60fps) sits right on the knife-edge
+/// of 4x240Hz (16.667ms) and 1x60Hz (16.667ms), causing DWM to drop VBlanks down to 48 or 30fps.
+/// Using 42% of the target frame interval (~7.0ms at 60fps, ~14.0ms at 30fps) keeps every common
+/// refresh rate safely >= target FPS (e.g., exact 120Hz on 240/360Hz, 72Hz on 144Hz, 60Hz on 60Hz)
+/// with >1.3ms jitter margin while still cutting 240/360Hz DWM copy bandwidth in half.
+pub fn wgc_min_update_interval_100ns(fps: u32) -> i64 {
+    let frame_100ns = 10_000_000i64 / (fps.max(1) as i64);
+    ((frame_100ns * 42) / 100).max(10_000) // floor at 1 ms
+}
+
 /// Compute a centered `(left, top, right, bottom)` destination rectangle inside
 /// `(out_w, out_h)` that preserves the source aspect ratio (letterbox or pillarbox).
 /// All coordinates are snapped to even pixels for NV12 4:2:0 chroma alignment.
@@ -452,5 +465,25 @@ mod tests {
             },
         ];
         assert_eq!(select_preferred_adapter(&intel_arc, None), Some(1));
+    }
+
+    #[test]
+    fn wgc_min_update_interval_never_starves_common_refresh_rates() {
+        for target_fps in [30u32, 60u32] {
+            let min_int_ms = wgc_min_update_interval_100ns(target_fps) as f64 / 10_000.0;
+            for refresh_hz in [60.0f64, 75.0, 100.0, 120.0, 144.0, 165.0, 240.0, 360.0] {
+                let vblank_ms = 1000.0 / refresh_hz;
+                // Account for +/-0.5ms DWM timestamp jitter on the worst-case (early) side
+                let mut skips = 1u32;
+                while (skips as f64 * vblank_ms) - 0.5 < min_int_ms {
+                    skips += 1;
+                }
+                let effective_fps = refresh_hz / skips as f64;
+                assert!(
+                    effective_fps >= target_fps as f64,
+                    "refresh={refresh_hz}Hz starved target={target_fps}fps: min_int={min_int_ms:.2}ms -> skips={skips} -> {effective_fps:.1}fps"
+                );
+            }
+        }
     }
 }

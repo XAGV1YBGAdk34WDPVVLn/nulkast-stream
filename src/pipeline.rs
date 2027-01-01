@@ -633,6 +633,9 @@ fn run_windows_video_loop(
         let mut qp_sum: u64 = 0;
         let mut qp_max: u32 = 0;
         let mut qp_count: u64 = 0;
+        let mut wgc_new_frames: u64 = 0;
+        let mut wgc_dup_frames: u64 = 0;
+        let mut last_video_ts_ms: Option<u64> = None;
         let mut drop_events: u64 = 0;
         let mut dropped_in_burst: u64 = 0;
 
@@ -687,21 +690,39 @@ fn run_windows_video_loop(
             if stop.load(Ordering::Relaxed) {
                 break;
             }
+            let tick_instant = next_tick;
+            let now_after_wait = Instant::now();
             next_tick += frame_interval;
-            if Instant::now() > next_tick + frame_interval * 4 {
-                next_tick = Instant::now() + frame_interval;
-            }
+            let frame_ts_instant = if now_after_wait > next_tick + frame_interval * 4 {
+                next_tick = now_after_wait + frame_interval;
+                now_after_wait
+            } else {
+                tick_instant
+            };
+            let raw_ts_ms = frame_ts_instant
+                .saturating_duration_since(session_epoch)
+                .as_millis() as u64;
+            let ts_ms = match last_video_ts_ms {
+                Some(prev) => raw_ts_ms.max(prev + 1),
+                None => raw_ts_ms,
+            };
+            last_video_ts_ms = Some(ts_ms);
 
             let t0 = Instant::now();
             let nv12_tex = if capture.is_attached() {
                 match capture.acquire_nv12_texture()? {
-                    Some(tex) => {
+                    Some((tex, is_new)) => {
                         standby.release_buffers();
+                        if is_new {
+                            wgc_new_frames += 1;
+                        } else {
+                            wgc_dup_frames += 1;
+                        }
                         tex
                     }
                     None => {
                         if last_standby_draw.elapsed() >= Duration::from_millis(33)
-                            || capture.current_nv12_texture().is_none()
+                            || !capture.has_nv12_frame()
                         {
                             let bgra = standby.render(session_epoch.elapsed().as_secs_f32());
                             last_standby_draw = Instant::now();
@@ -711,12 +732,12 @@ fn run_windows_video_loop(
                                 crate::standby::STANDBY_HEIGHT,
                             )?
                         } else {
-                            capture.current_nv12_texture().unwrap()
+                            capture.duplicate_current_nv12().unwrap()
                         }
                     }
                 }
             } else if last_standby_draw.elapsed() >= Duration::from_millis(33)
-                || capture.current_nv12_texture().is_none()
+                || !capture.has_nv12_frame()
             {
                 let bgra = standby.render(session_epoch.elapsed().as_secs_f32());
                 last_standby_draw = Instant::now();
@@ -726,11 +747,10 @@ fn run_windows_video_loop(
                     crate::standby::STANDBY_HEIGHT,
                 )?
             } else {
-                capture.current_nv12_texture().unwrap()
+                capture.duplicate_current_nv12().unwrap()
             };
             captured_frames += 1;
 
-            let ts_ms = session_epoch.elapsed().as_millis() as u64;
             if drop_until_keyframe && !requested_recovery_idr && tx.len() < 180 {
                 force_idr.store(true, Ordering::Relaxed);
                 requested_recovery_idr = true;
@@ -858,7 +878,8 @@ fn run_windows_video_loop(
                 }
             }
 
-            if last_heartbeat.elapsed() >= Duration::from_secs(30) {
+            let hb_elapsed = last_heartbeat.elapsed().as_secs_f64();
+            if hb_elapsed >= 30.0 {
                 last_heartbeat = Instant::now();
                 let enc_avg = if enc_count > 0 {
                     enc_ms_sum / enc_count as f64
@@ -880,8 +901,9 @@ fn run_windows_video_loop(
                 } else {
                     0.0
                 };
+                let wgc_fps = wgc_new_frames as f64 / hb_elapsed.max(0.001);
                 tracing::info!(
-                    "Video heartbeat: attached={}, state={:?}, fps={:.1}, target={}kbps, enc_avg={enc_avg:.2}ms, enc_max={enc_ms_max:.1}ms, qp_avg={qp_avg:.1}, qp_max={qp_max}, frame_kb={frame_kb:.1}, idr_kb={idr_kb:.1}, q_depth={}/240, encoded={}, dropped={}, drop_events={drop_events}, wgc_age={:.1}s",
+                    "Video heartbeat: attached={}, state={:?}, fps={:.1}, wgc_fps={wgc_fps:.1}, dup={wgc_dup_frames}, target={}kbps, enc_avg={enc_avg:.2}ms, enc_max={enc_ms_max:.1}ms, qp_avg={qp_avg:.1}, qp_max={qp_max}, frame_kb={frame_kb:.1}, idr_kb={idr_kb:.1}, q_depth={}/240, encoded={}, dropped={}, drop_events={drop_events}, wgc_age={:.1}s",
                     capture.is_attached(),
                     stats.state(),
                     stats.fps(),
@@ -911,6 +933,8 @@ fn run_windows_video_loop(
                 qp_sum = 0;
                 qp_max = 0;
                 qp_count = 0;
+                wgc_new_frames = 0;
+                wgc_dup_frames = 0;
             }
         }
         tracing::info!(

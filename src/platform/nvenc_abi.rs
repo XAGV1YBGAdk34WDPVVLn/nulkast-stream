@@ -2,6 +2,7 @@
 //! and an in-process C-ABI Mock RTX 3000 NVENC driver emulator for deterministic testing.
 
 use anyhow::{bail, Result};
+use std::collections::VecDeque;
 
 const BIT31: u32 = 1u32 << 31;
 
@@ -21,6 +22,7 @@ pub struct NvencVersionProfile {
     pub api_version: u32,
     pub fn_list_ver: u32,
     pub open_session_ver: u32,
+    pub caps_param_ver: u32,
     pub preset_config_ver: u32,
     pub config_ver: u32,
     pub init_params_ver: u32,
@@ -43,6 +45,7 @@ impl NvencVersionProfile {
                 api_version,
                 fn_list_ver: struct_ver(api_version, 2),
                 open_session_ver: struct_ver(api_version, 1),
+                caps_param_ver: struct_ver(api_version, 1),
                 preset_config_ver: struct_ver(api_version, 4) | BIT31,
                 config_ver: struct_ver(api_version, 8) | BIT31,
                 init_params_ver: struct_ver(api_version, 6) | BIT31,
@@ -60,6 +63,7 @@ impl NvencVersionProfile {
                 api_version,
                 fn_list_ver: struct_ver(api_version, 2),
                 open_session_ver: struct_ver(api_version, 1),
+                caps_param_ver: struct_ver(api_version, 1),
                 preset_config_ver: struct_ver(api_version, 4) | BIT31,
                 config_ver: struct_ver(api_version, 8) | BIT31,
                 init_params_ver: struct_ver(api_version, 5) | BIT31,
@@ -77,6 +81,7 @@ impl NvencVersionProfile {
                 api_version,
                 fn_list_ver: struct_ver(api_version, 2),
                 open_session_ver: struct_ver(api_version, 1),
+                caps_param_ver: struct_ver(api_version, 1),
                 preset_config_ver: struct_ver(api_version, 4) | BIT31,
                 config_ver: struct_ver(api_version, 7) | BIT31,
                 init_params_ver: struct_ver(api_version, 5) | BIT31,
@@ -170,6 +175,63 @@ impl EncoderOverloadGuard {
     #[allow(dead_code)]
     pub fn is_stepped_down(&self) -> bool {
         self.stepped_down
+    }
+}
+
+/// Computes strictly monotonic FLV DTS and non-negative Composition Time (`CTS = PTS - DTS`)
+/// for H.264 streams with B-frame reordering (`b_frames >= 0`).
+///
+/// Shifting submitted PTS forward by `ceil(b_frames * 1000 / fps)` guarantees `CTS >= 0`
+/// across normal `I B B P` mini-GOPs, forced mid-GOP IDRs, and transient OS/GPU stalls.
+#[derive(Debug, Clone)]
+pub struct BFrameTimestampQueue {
+    reorder_delay_ms: u64,
+    dts_fifo: VecDeque<u64>,
+    last_dts_ms: Option<u64>,
+}
+
+impl BFrameTimestampQueue {
+    pub fn new(fps: u32, b_frames: u32) -> Self {
+        let reorder_delay_ms = if b_frames == 0 {
+            0
+        } else {
+            ((b_frames as u64) * 1000).div_ceil(fps.max(1) as u64)
+        };
+        Self {
+            reorder_delay_ms,
+            dts_fifo: VecDeque::with_capacity(8),
+            last_dts_ms: None,
+        }
+    }
+
+    #[inline]
+    pub fn prepare_input_pts(&self, raw_ts_ms: u64) -> u64 {
+        raw_ts_ms.saturating_add(self.reorder_delay_ms)
+    }
+
+    #[inline]
+    pub fn on_submitted(&mut self, raw_ts_ms: u64) {
+        self.dts_fifo.push_back(raw_ts_ms);
+    }
+
+    /// Map a decoded-order encoder output `output_pts_ms` to `(flv_dts_ms, flv_cts_ms)`.
+    /// Guarantees `flv_dts_ms` is monotonically non-decreasing and `flv_cts_ms >= 0`.
+    pub fn on_output(&mut self, output_pts_ms: u64) -> (u32, i32) {
+        let queued_dts = self
+            .dts_fifo
+            .pop_front()
+            .unwrap_or_else(|| output_pts_ms.saturating_sub(self.reorder_delay_ms));
+        // Never allow DTS > PTS (e.g. if a large stall occurred mid-mini-GOP),
+        // while still guaranteeing monotonic non-decreasing DTS.
+        let mut dts = queued_dts.min(output_pts_ms);
+        if let Some(prev) = self.last_dts_ms {
+            if dts < prev {
+                dts = prev;
+            }
+        }
+        self.last_dts_ms = Some(dts);
+        let cts = (output_pts_ms as i64 - dts as i64).clamp(0, 8_388_607) as i32;
+        (dts as u32, cts)
     }
 }
 
@@ -681,5 +743,74 @@ mod tests {
                 assert_eq!(d.reconfigure_calls, 1);
             });
         }
+    }
+
+    #[test]
+    fn bframe_timestamp_queue_preserves_monotonic_dts_nonneg_cts_and_pts_order() {
+        let mut q = BFrameTimestampQueue::new(60, 2);
+        // Simulate 60fps input timestamps (I0, B1, B2, P3, B4, B5, P6)
+        let raw_ts = [0u64, 16, 33, 50, 66, 83, 100];
+        let in_pts: Vec<u64> = raw_ts.iter().map(|&t| q.prepare_input_pts(t)).collect();
+        for &t in &raw_ts {
+            q.on_submitted(t);
+        }
+
+        // Decode order: I0, P3, B1, B2, P6, B4, B5
+        let decode_order = [0usize, 3, 1, 2, 6, 4, 5];
+        let mut prev_dts = 0u32;
+        let mut recovered_pts = Vec::new();
+        for &idx in &decode_order {
+            let (dts, cts) = q.on_output(in_pts[idx]);
+            assert!(dts >= prev_dts, "DTS went backwards: {dts} < {prev_dts}");
+            assert!(cts >= 0, "CTS must be non-negative, got {cts}");
+            assert_eq!(dts as i64 + cts as i64, in_pts[idx] as i64);
+            prev_dts = dts;
+            recovered_pts.push((idx, dts as i64 + cts as i64));
+        }
+        // Sort by original display index and verify exact original PTS order
+        recovered_pts.sort_by_key(|&(idx, _)| idx);
+        for w in recovered_pts.windows(2) {
+            assert!(w[1].1 > w[0].1, "Recovered PTS not strictly increasing: {recovered_pts:?}");
+        }
+    }
+
+    #[test]
+    fn bframe_timestamp_queue_survives_mid_minigop_stall_and_forced_idr() {
+        let mut q = BFrameTimestampQueue::new(60, 2);
+        // Frame 0 (IDR) -> immediate
+        let p0 = q.prepare_input_pts(0);
+        q.on_submitted(0);
+        let (d0, c0) = q.on_output(p0);
+        assert_eq!((d0, c0), (0, 34));
+
+        // Frame 1 (B1) submitted at 16ms, then 200ms OS stall before Frame 2 (B2) & Frame 3 (P)
+        let p1 = q.prepare_input_pts(16);
+        let p2 = q.prepare_input_pts(233);
+        let p3 = q.prepare_input_pts(250);
+        q.on_submitted(16);
+        q.on_submitted(233);
+        q.on_submitted(250);
+
+        let (d_p3, c_p3) = q.on_output(p3);
+        let (d_b1, c_b1) = q.on_output(p1);
+        let (d_b2, c_b2) = q.on_output(p2);
+
+        assert!(d_p3 >= d0 && d_b1 >= d_p3 && d_b2 >= d_b1, "DTS must stay monotonic");
+        assert!(c_p3 >= 0 && c_b1 >= 0 && c_b2 >= 0, "CTS must stay non-negative");
+        assert_eq!(d_p3 as u64 + c_p3 as u64, p3);
+        assert_eq!(d_b1 as u64 + c_b1 as u64, p1);
+        assert_eq!(d_b2 as u64 + c_b2 as u64, p2);
+
+        // Forced IDR right after a single buffered B-frame (flushes 2 frames)
+        let p4 = q.prepare_input_pts(266);
+        let p5 = q.prepare_input_pts(283);
+        q.on_submitted(266);
+        q.on_submitted(283);
+        let (d4, c4) = q.on_output(p4);
+        let (d5, c5) = q.on_output(p5);
+        assert!(d4 >= d_b2 && d5 >= d4);
+        assert!(c4 >= 0 && c5 >= 0);
+        assert_eq!(d4 as u64 + c4 as u64, p4);
+        assert_eq!(d5 as u64 + c5 as u64, p5);
     }
 }
